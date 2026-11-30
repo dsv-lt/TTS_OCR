@@ -223,6 +223,11 @@ class TestOCRWatcher(unittest.TestCase):
         speakers = load_known_speakers(PROJECT_ROOT / "arknights_dict" / "character_voices.json")
         raw_lines = [
             OCRLine("AUTO SKIP", 0.98, (500, 10, 620, 30)),
+            OCRLine("1 X", 0.99, (400, 10, 440, 30)),
+            OCRLine("2 X", 0.99, (10, 30, 50, 50)),
+            OCRLine("1 Х", 0.99, (10, 55, 50, 75)),
+            OCRLine("[1 X] AUTO ►►► SKIP ►", 0.99, (400, 35, 620, 55)),
+            OCRLine("Произвольный HUD", 0.99, (600, 10, 950, 50)),
             OCRLine("АВТО ПРОПУСК", 0.99, (480, 10, 620, 35)),
             OCRLine("ПОДПИСАТЬСЯ", 0.99, (10, 30, 150, 50)),
             OCRLine("Глава 14", 0.98, (40, 60, 180, 85)),
@@ -231,7 +236,7 @@ class TestOCRWatcher(unittest.TestCase):
             OCRLine("12:34 / 45:00", 0.99, (10, 300, 120, 318)),
             OCRLine("шумный артефакт", 0.40, (200, 50, 300, 70)),
         ]
-        kept = filter_ui_lines(raw_lines, min_confidence=0.60)
+        kept = filter_ui_lines(raw_lines, min_confidence=0.60, frame_size=(1000, 600))
         self.assertEqual([ln.text for ln in kept], ["Глава 14", "Кальцит", "Мы выдвигаемся в Каздель."])
         self.assertEqual(assemble_dialogue(kept, known_speakers=speakers), "Кальцит: Глава 14 Мы выдвигаемся в Каздель.")
 

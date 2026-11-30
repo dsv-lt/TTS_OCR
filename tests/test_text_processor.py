@@ -648,6 +648,13 @@ class TestArknightsSileroTTS(unittest.TestCase):
             "Заражённая девушка": "female",
             "Раненая оперативница": "female",
             "Викторианская дворянка": "female",
+            "Дженни": "female",
+            "Дженни Смит": "female",
+            "Мисс Браун": "female",
+            "Мистер Грин": "male",
+            "Том Браун": "male",
+            "Билли": "male",
+            "Эмили": "female",
         }
         for name, exp_gender in expected.items():
             self.assertEqual(get_character_gender(name), exp_gender, msg=f"name={name}")

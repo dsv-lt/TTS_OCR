@@ -30,7 +30,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from arknights_dict.character_genders import all_known_character_names, get_character_gender  # noqa: E402
 from arknights_dict.text_processor import clean_ocr_text  # noqa: E402
-from tablet.ppocr_onnx import OCRLine, PPOCRv5Onnx  # noqa: E402
+from tablet.ppocr_onnx import OCRLine, PPOCRv5Onnx, is_top_right_hud_box  # noqa: E402
 
 
 DEFAULT_CROP = "0.0,0.05,1.0,1.0"
@@ -78,6 +78,13 @@ UI_NOISE_TOKENS = frozenset(
 )
 YOUTUBE_TIME_RE = re.compile(
     r"^\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*/\s*\d{1,2}:\d{2}(?::\d{2})?)?\s*$"
+)
+HUD_NOISE_RE = re.compile(
+    r"^(?:[\[\]()|►▶▷▸»>\s]*"
+    r"(?:\d+(?:[.,]\d+)?\s*[xх×]|AUTO|SKIP|LOG|HIDE|MENU|BACKLOG|REVIEW|SPEED|"
+    r"АВТО|ПРОПУСК|ПРОПУСТИТЬ|ЛОГ|ЖУРНАЛ|СКРЫТЬ|МЕНЮ)"
+    r"[\[\]()|►▶▷▸»>\s]*)+$",
+    re.IGNORECASE,
 )
 
 
@@ -199,16 +206,23 @@ def load_known_speakers(path: Path | None) -> set[str]:
     return {str(k).strip().lower() for k in raw.keys() if str(k).strip()}
 
 
-def filter_ui_lines(lines: list[OCRLine], min_confidence: float = 0.60) -> list[OCRLine]:
-    """Отфильтровывает неуверенные распознавания, кнопки интерфейса и таймкоды YouTube."""
+def filter_ui_lines(
+    lines: list[OCRLine],
+    min_confidence: float = 0.60,
+    *,
+    frame_size: tuple[int, int] | None = None,
+) -> list[OCRLine]:
+    """Отфильтровывает неуверенные распознавания, правый верхний HUD, кнопки и таймкоды."""
     kept: list[OCRLine] = []
     for line in lines:
         if line.confidence < min_confidence:
             continue
+        if frame_size is not None and is_top_right_hud_box(line.box, frame_size):
+            continue
         cleaned = clean_ocr_text(line.text)
         if not cleaned:
             continue
-        if YOUTUBE_TIME_RE.match(cleaned):
+        if YOUTUBE_TIME_RE.match(cleaned) or HUD_NOISE_RE.match(cleaned):
             continue
         alnum_count = sum(ch.isalnum() for ch in cleaned)
         if alnum_count < 2 and cleaned != "W":
@@ -556,7 +570,7 @@ class OCRWatcher:
         """Распознаёт рабочий кроп через PP-OCRv5 и возвращает (crop, raw_lines, kept_lines, phrase)."""
         cropped = crop_image(frame, self.crop_box).convert("RGB")
         raw_lines = self._ensure_ppocr()(cropped)
-        kept_lines = filter_ui_lines(raw_lines, min_confidence=self.min_confidence)
+        kept_lines = filter_ui_lines(raw_lines, min_confidence=self.min_confidence, frame_size=cropped.size)
         phrase = assemble_dialogue(kept_lines, known_speakers=self.known_speakers)
         return cropped, raw_lines, kept_lines, clean_ocr_text(phrase)
 
@@ -597,7 +611,7 @@ class OCRWatcher:
             self._prev_preview = preview
 
             raw_lines = self._ensure_ppocr()(cropped_body.convert("RGB"))
-            kept_lines = filter_ui_lines(raw_lines, min_confidence=self.min_confidence)
+            kept_lines = filter_ui_lines(raw_lines, min_confidence=self.min_confidence, frame_size=cropped_body.size)
             phrase = clean_ocr_text(assemble_dialogue(kept_lines, known_speakers=self.known_speakers))
             if len(normalize_for_compare(phrase)) < self.min_chars:
                 return None

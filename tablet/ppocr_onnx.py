@@ -365,6 +365,15 @@ def ctc_greedy_decode(logits: np.ndarray, chars: list[str]) -> tuple[str, float]
     return text, float(sum(kept_confs) / len(kept_confs))
 
 
+def is_top_right_hud_box(box: tuple[int, int, int, int], image_size: tuple[int, int]) -> bool:
+    """Возвращает True для элементов интерфейса в правом верхнем углу (1 X, AUTO, SKIP)."""
+    w, h = image_size
+    if w <= 0 or h <= 0:
+        return False
+    bx1, _by1, _bx2, by2 = box
+    return bx1 >= w * 0.55 and by2 <= h * 0.18
+
+
 class PPOCRv5Onnx:
     """Лёгкий полноэкранный OCR-пайплайн на ONNX Runtime (PP-OCRv5 det + eslav_PP-OCRv5 rec)."""
 
@@ -467,12 +476,19 @@ class PPOCRv5Onnx:
         outputs = self.rec_session.run(None, {self.rec_input_name: tensor})
         return ctc_greedy_decode(outputs[0], self.chars)
 
-    def recognize_image(self, image: Image.Image) -> list[OCRLine]:
-        """Детектирует и распознаёт все текстовые строки на изображении."""
+    def recognize_image(
+        self,
+        image: Image.Image,
+        *,
+        ignore_top_right_hud: bool = True,
+    ) -> list[OCRLine]:
+        """Детектирует и распознаёт текстовые строки, пропуская правый верхний угол HUD."""
         rgb = image.convert("RGB")
         boxes = self.detect_boxes(rgb)
         lines: list[OCRLine] = []
         for box in boxes:
+            if ignore_top_right_hud and is_top_right_hud_box(box, rgb.size):
+                continue
             crop = rgb.crop(box)
             text, conf = self.recognize_crop(crop)
             if text:

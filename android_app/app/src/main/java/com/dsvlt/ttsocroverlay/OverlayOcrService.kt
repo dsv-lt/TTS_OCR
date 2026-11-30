@@ -42,9 +42,11 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import org.json.JSONObject
 
 class OverlayOcrService : Service() {
 
@@ -60,7 +62,26 @@ class OverlayOcrService : Service() {
         private const val STATE_PAUSED = 0
         private const val STATE_STARTING = 1
         private const val STATE_ACTIVE = 2
+
+        private const val DIFF_W = 80
+        private const val DIFF_H = 45
+        private const val PIXEL_DIFF_THRESHOLD = 0.004f
     }
+
+    private data class SentenceJob(
+        val text: String,
+        val speaker: String,
+        val speed: Float,
+        val generation: Int,
+        val utteranceId: Long
+    )
+
+    private data class OcrRecognizeResult(
+        val text: String,
+        val speaker: String,
+        val character: String,
+        val sentences: List<String>
+    )
 
     private lateinit var prefs: Prefs
     private lateinit var windowManager: WindowManager
@@ -76,15 +97,20 @@ class OverlayOcrService : Service() {
     private var imageReader: ImageReader? = null
     private var captureWidth = 0
     private var captureHeight = 0
+    private var prevFrameLuma: ByteArray? = null
 
     private val currentState = AtomicInteger(STATE_PAUSED)
     private val destroyed = AtomicBoolean(false)
     private val needResetOcr = AtomicBoolean(true)
     private val isPlayingAudio = AtomicBoolean(false)
     private val foregroundStarted = AtomicBoolean(false)
+    private val utteranceCounter = AtomicLong(0L)
 
     private var captureThread: Thread? = null
+    private var synthThread: Thread? = null
     private var audioThread: Thread? = null
+    private val ttsLock = Object()
+    private val ttsQueue = ArrayDeque<SentenceJob>()
     private val audioLock = Object()
     private val wavQueue = ArrayDeque<File>()
     private var mediaPlayer: MediaPlayer? = null
@@ -102,6 +128,7 @@ class OverlayOcrService : Service() {
         prefs = Prefs(this)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         createNotificationChannel()
+        startSynthThread()
         startAudioThread()
     }
 
@@ -160,9 +187,13 @@ class OverlayOcrService : Service() {
     override fun onDestroy() {
         destroyed.set(true)
         pauseOcrAndAudio()
+        synchronized(ttsLock) {
+            (ttsLock as java.lang.Object).notifyAll()
+        }
         synchronized(audioLock) {
             (audioLock as java.lang.Object).notifyAll()
         }
+        synthThread?.interrupt()
         audioThread?.interrupt()
         captureThread?.interrupt()
 
@@ -204,6 +235,15 @@ class OverlayOcrService : Service() {
     }
 
     private fun startForegroundCompat() {
+        val notif = buildNotification("Боковая кнопка активна")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
         val openIntent = Intent(this, MainActivity::class.java)
         val pi = PendingIntent.getActivity(
             this,
@@ -211,18 +251,20 @@ class OverlayOcrService : Service() {
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val notif = Notification.Builder(this, CHANNEL_ID)
+        return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Arknights TTS OCR")
-            .setContentText("Боковая кнопка активна")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pi)
             .setOngoing(true)
             .build()
+    }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        } else {
-            startForeground(NOTIF_ID, notif)
+    private fun updateNotificationText(text: String) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIF_ID, buildNotification(text))
+        } catch (_: Throwable) {
         }
     }
 
@@ -393,7 +435,9 @@ class OverlayOcrService : Service() {
 
     private fun pauseOcrAndAudio() {
         currentState.set(STATE_PAUSED)
+        prevFrameLuma = null
         updateButtonVisual(STATE_PAUSED)
+        updateNotificationText("Боковая кнопка на паузе")
         captureThread?.interrupt()
         captureThread = null
         clearAudioQueueAndStopPlayer()
@@ -403,7 +447,9 @@ class OverlayOcrService : Service() {
         if (!currentState.compareAndSet(STATE_PAUSED, STATE_STARTING)) {
             return
         }
+        prevFrameLuma = null
         updateButtonVisual(STATE_STARTING)
+        updateNotificationText("Запуск сервера Termux...")
         needResetOcr.set(true)
 
         val worker = Thread {
@@ -411,7 +457,7 @@ class OverlayOcrService : Service() {
                 val ready = TermuxLauncher.ensureServerReady(
                     context = this,
                     prefs = prefs,
-                    maxWaitMs = 35000L,
+                    maxWaitMs = 55000L,
                     isCancelled = { destroyed.get() || currentState.get() == STATE_PAUSED }
                 )
                 if (destroyed.get() || currentState.get() == STATE_PAUSED) {
@@ -426,17 +472,20 @@ class OverlayOcrService : Service() {
                     showToast(msg)
                     currentState.set(STATE_PAUSED)
                     updateButtonVisual(STATE_PAUSED)
+                    updateNotificationText("Сервер не ответил")
                     return@Thread
                 }
 
                 currentState.set(STATE_ACTIVE)
                 updateButtonVisual(STATE_ACTIVE)
+                updateNotificationText("OCR активен")
                 runCaptureLoop()
             } catch (t: Throwable) {
                 CrashLog.recordError(applicationContext, "startOcrSession", t)
                 showToast("Ошибка запуска OCR: ${t.javaClass.simpleName}: ${t.message}")
                 currentState.set(STATE_PAUSED)
                 updateButtonVisual(STATE_PAUSED)
+                updateNotificationText("Ошибка OCR")
             }
         }
         captureThread = worker
@@ -466,7 +515,7 @@ class OverlayOcrService : Service() {
     private fun ensureVirtualDisplayMatchesScreen(): Boolean {
         val (rawW, rawH, dpi) = getScreenSizeAndDpi()
         val maxSide = max(rawW, rawH)
-        val scale = if (maxSide > 1280) 1280f / maxSide.toFloat() else 1f
+        val scale = if (maxSide > 960) 960f / maxSide.toFloat() else 1f
         val targetW = max(64, (rawW * scale).roundToInt())
         val targetH = max(64, (rawH * scale).roundToInt())
 
@@ -531,7 +580,39 @@ class OverlayOcrService : Service() {
         captureHeight = 0
     }
 
-    private fun grabScreenJpeg(): ByteArray? {
+    private class FallbackToOcrTtsException : Exception()
+
+    private fun hasScreenChanged(bmp: Bitmap, skipIfStatic: Boolean): Boolean {
+        val w = bmp.width
+        val h = bmp.height
+        val currLuma = ByteArray(DIFF_W * DIFF_H)
+        val prev = prevFrameLuma
+        var diffSum = 0L
+        var idx = 0
+        for (row in 0 until DIFF_H) {
+            val y = (h * 0.05f + (row + 0.5f) * (h * 0.95f) / DIFF_H).toInt().coerceIn(0, h - 1)
+            for (col in 0 until DIFF_W) {
+                val x = ((col + 0.5f) * w / DIFF_W).toInt().coerceIn(0, w - 1)
+                val px = bmp.getPixel(x, y)
+                val luma = ((px shr 16 and 0xff) * 30 + (px shr 8 and 0xff) * 59 + (px and 0xff) * 11) / 100
+                currLuma[idx] = luma.toByte()
+                if (prev != null) {
+                    diffSum += abs(luma - (prev[idx].toInt() and 0xff))
+                }
+                idx++
+            }
+        }
+        if (skipIfStatic && prev != null) {
+            val score = diffSum.toFloat() / (DIFF_W * DIFF_H * 255f)
+            if (score < PIXEL_DIFF_THRESHOLD) {
+                return false
+            }
+        }
+        prevFrameLuma = currLuma
+        return true
+    }
+
+    private fun grabScreenJpeg(skipIfStatic: Boolean): ByteArray? {
         if (!ensureVirtualDisplayMatchesScreen()) {
             return null
         }
@@ -567,6 +648,9 @@ class OverlayOcrService : Service() {
                     packed.rewind()
                     bmp.copyPixelsFromBuffer(packed)
                 }
+                if (!hasScreenChanged(bmp, skipIfStatic)) {
+                    return null
+                }
                 val out = ByteArrayOutputStream()
                 bmp.compress(Bitmap.CompressFormat.JPEG, 82, out)
                 out.toByteArray()
@@ -579,7 +663,7 @@ class OverlayOcrService : Service() {
 
     private fun runCaptureLoop() {
         try {
-            Thread.sleep(240L)
+            Thread.sleep(150L)
         } catch (_: InterruptedException) {
             return
         }
@@ -587,12 +671,26 @@ class OverlayOcrService : Service() {
         while (!destroyed.get() && currentState.get() == STATE_ACTIVE) {
             val tickStart = System.currentTimeMillis()
             try {
-                val jpeg = grabScreenJpeg()
+                val resetPending = needResetOcr.get()
+                val jpeg = grabScreenJpeg(skipIfStatic = !resetPending)
                 if (jpeg != null) {
                     val resetFlag = needResetOcr.getAndSet(false)
-                    val wavBytes = postOcrFrame(jpeg, resetFlag)
-                    if (wavBytes != null && currentState.get() == STATE_ACTIVE) {
-                        enqueueWavBytes(wavBytes)
+                    try {
+                        val recognized = postOcrRecognize(jpeg, resetFlag)
+                        if (recognized != null && currentState.get() == STATE_ACTIVE) {
+                            val label = if (recognized.character.isNotEmpty()) {
+                                "${recognized.character} [${recognized.speaker}]"
+                            } else {
+                                "[${recognized.speaker}]"
+                            }
+                            updateNotificationText("$label: ${recognized.text.take(60)}")
+                            enqueueSentences(recognized.sentences, recognized.speaker, prefs.speed)
+                        }
+                    } catch (_: FallbackToOcrTtsException) {
+                        val wavBytes = postOcrFrame(jpeg, resetFlag)
+                        if (wavBytes != null && currentState.get() == STATE_ACTIVE) {
+                            enqueueWavBytes(wavBytes)
+                        }
                     }
                 }
             } catch (_: InterruptedException) {
@@ -607,25 +705,112 @@ class OverlayOcrService : Service() {
                         break
                     }
                     try {
-                        Thread.sleep(1200L)
+                        Thread.sleep(1000L)
                     } catch (_: InterruptedException) {
                         break
                     }
                 }
             }
 
-            val targetInterval = if (prefs.playbackMode == "queue" && isPlayingAudio.get()) {
-                max(prefs.intervalMs * 2L, 1200L)
-            } else {
-                prefs.intervalMs
-            }
             val elapsed = System.currentTimeMillis() - tickStart
-            val sleepMs = max(80L, targetInterval - elapsed)
+            val sleepMs = max(60L, prefs.intervalMs - elapsed)
             try {
                 Thread.sleep(sleepMs)
             } catch (_: InterruptedException) {
                 break
             }
+        }
+    }
+
+    private fun postOcrRecognize(jpegBytes: ByteArray, reset: Boolean): OcrRecognizeResult? {
+        val base = prefs.serverUrl.trimEnd('/')
+        val qMale = URLEncoder.encode(prefs.maleSpeaker, "UTF-8")
+        val qFemale = URLEncoder.encode(prefs.femaleSpeaker, "UTF-8")
+        val qSpeaker = URLEncoder.encode(prefs.defaultSpeaker, "UTF-8")
+        val qReset = if (reset) "1" else "0"
+        val endpoint =
+            "$base/ocr?speaker=$qSpeaker&male_speaker=$qMale&female_speaker=$qFemale&reset=$qReset"
+
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 5000
+            readTimeout = 20000
+            setRequestProperty("Content-Type", "image/jpeg")
+            setRequestProperty("Accept", "application/json")
+            setFixedLengthStreamingMode(jpegBytes.size)
+        }
+        return try {
+            conn.outputStream.use { it.write(jpegBytes) }
+            val code = conn.responseCode
+            if (code == 204) {
+                null
+            } else if (code == 404) {
+                throw FallbackToOcrTtsException()
+            } else if (code in 200..299) {
+                val body = conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+                val json = JSONObject(body)
+                val text = json.optString("text", "")
+                val speaker = json.optString("speaker", prefs.defaultSpeaker)
+                val character = json.optString("character", "")
+                val arr = json.optJSONArray("sentences")
+                val sentences = mutableListOf<String>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i, "").trim()
+                        if (s.isNotEmpty()) {
+                            sentences.add(s)
+                        }
+                    }
+                }
+                if (sentences.isEmpty() && text.isNotBlank()) {
+                    sentences.add(text)
+                }
+                if (sentences.isEmpty()) {
+                    null
+                } else {
+                    OcrRecognizeResult(
+                        text = text,
+                        speaker = speaker,
+                        character = character,
+                        sentences = sentences
+                    )
+                }
+            } else {
+                throw RuntimeException("HTTP $code")
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun postTtsWav(text: String, speaker: String, speed: Float): ByteArray {
+        val base = prefs.serverUrl.trimEnd('/')
+        val payload = JSONObject().apply {
+            put("text", text)
+            put("speaker", speaker)
+            put("speed", speed.toDouble())
+        }.toString().toByteArray(Charsets.UTF_8)
+
+        val conn = (URL("$base/tts").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 5000
+            readTimeout = 20000
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Accept", "audio/wav")
+            setFixedLengthStreamingMode(payload.size)
+        }
+        return try {
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                conn.inputStream.use { it.readBytes() }
+            } else {
+                throw RuntimeException("TTS HTTP $code")
+            }
+        } finally {
+            conn.disconnect()
         }
     }
 
@@ -663,6 +848,51 @@ class OverlayOcrService : Service() {
         }
     }
 
+    private fun enqueueSentences(sentences: List<String>, speaker: String, speed: Float) {
+        val uid = utteranceCounter.incrementAndGet()
+        synchronized(ttsLock) {
+            val gen = if (prefs.playbackMode == "interrupt") {
+                synchronized(audioLock) {
+                    playbackGeneration++
+                    while (wavQueue.isNotEmpty()) {
+                        wavQueue.removeFirst().delete()
+                    }
+                    stopCurrentPlayerLocked()
+                    playbackGeneration
+                }
+            } else {
+                synchronized(audioLock) { playbackGeneration }
+            }
+
+            if (prefs.playbackMode == "interrupt") {
+                ttsQueue.clear()
+            } else {
+                val distinctUids = linkedSetOf<Long>()
+                for (job in ttsQueue) {
+                    distinctUids.add(job.utteranceId)
+                }
+                while (distinctUids.size >= 2) {
+                    val dropUid = distinctUids.first()
+                    distinctUids.remove(dropUid)
+                    val iter = ttsQueue.iterator()
+                    while (iter.hasNext()) {
+                        if (iter.next().utteranceId == dropUid) {
+                            iter.remove()
+                        }
+                    }
+                }
+            }
+
+            for (s in sentences) {
+                val clean = s.trim()
+                if (clean.isNotEmpty()) {
+                    ttsQueue.addLast(SentenceJob(clean, speaker, speed, gen, uid))
+                }
+            }
+            (ttsLock as java.lang.Object).notifyAll()
+        }
+    }
+
     private fun enqueueWavBytes(wavBytes: ByteArray) {
         val file = File.createTempFile("ocr_tts_", ".wav", cacheDir)
         file.writeBytes(wavBytes)
@@ -675,7 +905,7 @@ class OverlayOcrService : Service() {
                 }
                 stopCurrentPlayerLocked()
             } else {
-                while (wavQueue.size >= 2) {
+                while (wavQueue.size >= 6) {
                     wavQueue.removeFirst().delete()
                 }
             }
@@ -685,14 +915,72 @@ class OverlayOcrService : Service() {
     }
 
     private fun clearAudioQueueAndStopPlayer() {
-        synchronized(audioLock) {
-            playbackGeneration++
-            while (wavQueue.isNotEmpty()) {
-                wavQueue.removeFirst().delete()
+        synchronized(ttsLock) {
+            ttsQueue.clear()
+            synchronized(audioLock) {
+                playbackGeneration++
+                while (wavQueue.isNotEmpty()) {
+                    wavQueue.removeFirst().delete()
+                }
+                stopCurrentPlayerLocked()
+                (audioLock as java.lang.Object).notifyAll()
             }
-            stopCurrentPlayerLocked()
-            (audioLock as java.lang.Object).notifyAll()
+            (ttsLock as java.lang.Object).notifyAll()
         }
+    }
+
+    private fun startSynthThread() {
+        val thread = Thread {
+            while (!destroyed.get()) {
+                val job: SentenceJob
+                synchronized(ttsLock) {
+                    while (!destroyed.get() && ttsQueue.isEmpty()) {
+                        try {
+                            (ttsLock as java.lang.Object).wait()
+                        } catch (_: InterruptedException) {
+                            return@Thread
+                        }
+                    }
+                    if (destroyed.get()) {
+                        return@Thread
+                    }
+                    job = ttsQueue.removeFirst()
+                }
+
+                val currentGen = synchronized(audioLock) { playbackGeneration }
+                if (currentState.get() != STATE_ACTIVE || job.generation != currentGen) {
+                    continue
+                }
+
+                var tempFile: File? = null
+                try {
+                    val wavBytes = postTtsWav(job.text, job.speaker, job.speed)
+                    val file = File.createTempFile("ocr_tts_", ".wav", cacheDir)
+                    tempFile = file
+                    file.writeBytes(wavBytes)
+
+                    synchronized(audioLock) {
+                        if (destroyed.get() || currentState.get() != STATE_ACTIVE || job.generation != playbackGeneration) {
+                            file.delete()
+                        } else {
+                            while (wavQueue.size >= 6) {
+                                wavQueue.removeFirst().delete()
+                            }
+                            wavQueue.addLast(file)
+                            (audioLock as java.lang.Object).notifyAll()
+                        }
+                    }
+                } catch (_: InterruptedException) {
+                    tempFile?.delete()
+                    break
+                } catch (t: Throwable) {
+                    tempFile?.delete()
+                    CrashLog.recordError(applicationContext, "synthThread", t)
+                }
+            }
+        }
+        synthThread = thread
+        thread.start()
     }
 
     private fun stopCurrentPlayerLocked() {

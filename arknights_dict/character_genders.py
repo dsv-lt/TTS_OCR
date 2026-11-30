@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import re
 from typing import Literal
 
@@ -9,6 +10,7 @@ from typing import Literal
 Gender = Literal["male", "female"]
 
 _BRACKET_TAIL_RE = re.compile(r"\s*[\(\[].*?[\)\]]\s*$")
+_TAIL_SPLIT_RE = re.compile(r"\s*(?:/|\||—|–|\s-\s)\s*")
 
 _GENERIC_NPC_ROLES: dict[str, Gender] = {
     "солдат": "male",
@@ -327,22 +329,53 @@ def _normalize_speaker_name(name: str) -> str:
     return re.sub(r"\s+", " ", cleaned).lower()
 
 
-def get_character_gender(name: str) -> Gender | None:
-    """Возвращает 'male' или 'female' для известного персонажа/роли, либо None."""
+def match_character_name(
+    name: str,
+    *,
+    fuzzy: bool = True,
+    min_fuzzy_ratio: float = 0.82,
+) -> tuple[str, Gender] | None:
+    """Возвращает (нормализованное_имя, пол) для известного персонажа/роли, либо None."""
     norm = _normalize_speaker_name(name)
     if not norm:
         return None
     if norm in CHARACTER_GENDERS:
-        return CHARACTER_GENDERS[norm]
+        return norm, CHARACTER_GENDERS[norm]
 
     base = _BRACKET_TAIL_RE.sub("", norm).strip()
     if base and base in CHARACTER_GENDERS:
-        return CHARACTER_GENDERS[base]
+        return base, CHARACTER_GENDERS[base]
 
-    first_token = (base or norm).split(" ", 1)[0]
+    head = _TAIL_SPLIT_RE.split(base or norm, maxsplit=1)[0].strip()
+    if head and head in CHARACTER_GENDERS:
+        return head, CHARACTER_GENDERS[head]
+
+    candidate = head or base or norm
+    first_token = candidate.split(" ", 1)[0]
     if first_token in _GENERIC_NPC_ROLES:
-        return _GENERIC_NPC_ROLES[first_token]
+        return first_token, _GENERIC_NPC_ROLES[first_token]
+
+    if fuzzy and len(candidate) >= 5 and len(candidate.split()) <= 2:
+        matches: list[tuple[float, str, Gender]] = []
+        for key, gender in CHARACTER_GENDERS.items():
+            if len(key) < 5 or abs(len(key) - len(candidate)) > 2:
+                continue
+            ratio = SequenceMatcher(None, candidate, key).ratio()
+            if ratio >= min_fuzzy_ratio:
+                matches.append((ratio, key, gender))
+        if matches:
+            matches.sort(key=lambda item: item[0], reverse=True)
+            best_ratio, best_key, best_gender = matches[0]
+            near_genders = {g for r, _, g in matches if r >= best_ratio - 0.03}
+            if len(near_genders) == 1:
+                return best_key, best_gender
     return None
+
+
+def get_character_gender(name: str, *, fuzzy: bool = True) -> Gender | None:
+    """Возвращает 'male' или 'female' для известного персонажа/роли, либо None."""
+    matched = match_character_name(name, fuzzy=fuzzy)
+    return matched[1] if matched is not None else None
 
 
 def all_known_character_names() -> set[str]:

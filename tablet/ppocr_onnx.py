@@ -373,7 +373,7 @@ class PPOCRv5Onnx:
         model_dir: str | Path | None = None,
         *,
         auto_download: bool = True,
-        max_side: int = 960,
+        max_side: int = 640,
         det_thresh: float = 0.30,
         box_thresh: float = 0.55,
         rec_height: int = 48,

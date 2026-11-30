@@ -5,11 +5,7 @@ export PATH="/data/data/com.termux/files/usr/bin:${PATH:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
-if [ ! -t 1 ]; then
-  exec >> "${PROJECT_DIR}/server.log" 2>&1
-  echo "=== Запуск из Termux RUN_COMMAND: $(date -Iseconds 2>/dev/null || date) ==="
-fi
+PID_FILE="${PROJECT_DIR}/.server.pid"
 
 if command -v termux-wake-lock >/dev/null 2>&1; then
   termux-wake-lock || true
@@ -20,15 +16,48 @@ if command -v curl >/dev/null 2>&1 && curl -sf http://127.0.0.1:5000/health >/de
   exit 0
 fi
 
+if [ -f "${PID_FILE}" ]; then
+  OLD_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
+  if [ -n "${OLD_PID}" ] && kill -0 "${OLD_PID}" 2>/dev/null; then
+    CMDLINE="$(tr '\0' ' ' < "/proc/${OLD_PID}/cmdline" 2>/dev/null || true)"
+    if [[ "${CMDLINE}" == *"tts_server.py"* ]]; then
+      echo "TTS-сервер уже запускается (PID ${OLD_PID})"
+      exit 0
+    fi
+  fi
+  rm -f "${PID_FILE}"
+fi
+
 cd "${PROJECT_DIR}"
 
 SPEAKER="${1:-eugene}"
 shift || true
 
-exec python3 tablet/tts_server.py \
-  --speaker "${SPEAKER}" \
-  --lower-memory \
-  --dict-dir arknights_dict \
-  --host 127.0.0.1 \
-  --port 5000 \
+SERVER_ARGS=(
+  tablet/tts_server.py
+  --speaker "${SPEAKER}"
+  --auto-speaker
+  --enable-ocr
+  --ocr-det-max-side 640
+  --sentence-pause 0.06
+  --lower-memory
+  --dict-dir arknights_dict
+  --host 127.0.0.1
+  --port 5000
   "$@"
+)
+
+if [ ! -t 1 ]; then
+  {
+    echo "=== Запуск из Termux RUN_COMMAND: $(date -Iseconds 2>/dev/null || date) ==="
+    nohup python3 -u "${SERVER_ARGS[@]}" </dev/null >> "${PROJECT_DIR}/server.log" 2>&1 &
+    PID=$!
+    echo "${PID}" > "${PID_FILE}"
+    disown 2>/dev/null || true
+    echo "TTS-сервер запущен в фоне (PID ${PID})"
+  } >> "${PROJECT_DIR}/server.log" 2>&1
+  exit 0
+fi
+
+echo "$$" > "${PID_FILE}"
+exec python3 -u "${SERVER_ARGS[@]}"

@@ -510,6 +510,123 @@ class TestArknightsSileroTTS(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_fuzzy_character_matching_and_unknown_speaker_log(self) -> None:
+        self.assertEqual(get_character_gender("Кальцнт"), "female")
+        self.assertEqual(get_character_gender("Доктр"), "male")
+        self.assertEqual(get_character_gender("Кальцит / Родос"), "female")
+        self.assertIsNone(get_character_gender("сама"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            unknown_spk_log = Path(tmp) / "unknown_speakers.txt"
+            mock_engine = _MockSileroEngine()
+            silero = SileroOnnxTTS(speaker="eugene", engine=mock_engine)
+            proc = ArknightsTextProcessor(self.dict_dir)
+            state = TTSServiceState(
+                tts=silero,
+                processor=proc,
+                cache_size=4,
+                auto_speaker=True,
+                unknown_speakers_log=unknown_spk_log,
+            )
+            state.synthesize_cached_with_meta("НезнакомецТест: Привет!")
+            state.synthesize_cached_with_meta("НезнакомецТест: Ещё раз!")
+            self.assertEqual(unknown_spk_log.read_text(encoding="utf-8").splitlines(), ["НезнакомецТест"])
+
+    def test_http_server_ocr_json_endpoint_and_implicit_gender_routing(self) -> None:
+        from PIL import Image
+
+        mock_engine = _MockSileroEngine()
+        silero = SileroOnnxTTS(speaker="eugene", engine=mock_engine)
+        proc = ArknightsTextProcessor(self.dict_dir)
+
+        def fake_ppocr(img: Image.Image) -> list[OCRLine]:
+            return [
+                OCRLine("Кальцит", 0.99, (40, 200, 140, 230)),
+                OCRLine("Мы выдвигаемся. Держите строй!", 0.97, (40, 240, 420, 270)),
+            ]
+
+        watcher = OCRWatcher(
+            crop_box=parse_crop_box("0.0,0.05,1.0,1.0"),
+            engine="ppocr",
+            pixel_diff_threshold=0.005,
+            known_speakers={"кальцит", "амия", "доктор"},
+            ppocr_fn=fake_ppocr,
+        )
+        # Специально auto_speaker=False: передача male_speaker/female_speaker в запросе всё равно должна включать выбор пола.
+        state = TTSServiceState(
+            tts=silero,
+            processor=proc,
+            cache_size=8,
+            auto_speaker=False,
+            ocr_watcher=watcher,
+        )
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            buf = io.BytesIO()
+            Image.new("RGB", (320, 200), color=(20, 20, 30)).save(buf, format="JPEG")
+            jpeg_bytes = buf.getvalue()
+
+            req1 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/ocr?speaker=eugene&male_speaker=aidar&female_speaker=baya",
+                data=jpeg_bytes,
+                headers={"Content-Type": "image/jpeg"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req1) as resp1:
+                self.assertEqual(resp1.status, 200)
+                data = json.loads(resp1.read().decode("utf-8"))
+                self.assertEqual(data["status"], "spoken")
+                self.assertEqual(data["speaker"], "baya")
+                self.assertEqual(data["character"], "Кальцит")
+                self.assertEqual(data["gender"], "female")
+                self.assertEqual(data["sentences"], ["Мы выдвигаемся.", "Держите строй!"])
+
+            # Повторный кадр -> 204.
+            req2 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/ocr?speaker=eugene&male_speaker=aidar&female_speaker=baya",
+                data=jpeg_bytes,
+                headers={"Content-Type": "image/jpeg"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req2) as resp2:
+                self.assertEqual(resp2.status, 204)
+
+            # После reset=1 -> снова 200.
+            req3 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/ocr?speaker=eugene&male_speaker=aidar&female_speaker=baya&reset=1",
+                data=jpeg_bytes,
+                headers={"Content-Type": "image/jpeg"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req3) as resp3:
+                self.assertEqual(resp3.status, 200)
+
+            # POST /tts с auto_speaker=False, но с female_speaker в JSON -> xenia.
+            tts_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/tts",
+                data=json.dumps(
+                    {
+                        "text": "Амия: Начинаем проверку.",
+                        "speaker": "eugene",
+                        "male_speaker": "aidar",
+                        "female_speaker": "xenia",
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(tts_req) as tts_resp:
+                self.assertEqual(tts_resp.status, 200)
+                self.assertEqual(tts_resp.headers.get("X-TTS-Speaker"), "xenia")
+                self.assertTrue(tts_resp.read().startswith(b"RIFF"))
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

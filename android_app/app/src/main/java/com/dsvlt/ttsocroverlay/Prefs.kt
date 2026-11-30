@@ -22,7 +22,7 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putString("default_speaker", value).apply()
 
     var speed: Float
-        get() = sp.getFloat("speed", 1.15f).coerceIn(0.6f, 2.0f)
+        get() = sp.getFloat("speed", 1.25f).coerceIn(0.6f, 2.0f)
         set(value) = sp.edit().putFloat("speed", value.coerceIn(0.6f, 2.0f)).apply()
 
     var playbackMode: String
@@ -30,8 +30,8 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putString("playback_mode", value).apply()
 
     var intervalMs: Long
-        get() = sp.getLong("interval_ms", 700L).coerceIn(400L, 3000L)
-        set(value) = sp.edit().putLong("interval_ms", value.coerceIn(400L, 3000L)).apply()
+        get() = sp.getLong("interval_ms", 350L).coerceIn(200L, 3000L)
+        set(value) = sp.edit().putLong("interval_ms", value.coerceIn(200L, 3000L)).apply()
 
     var overlayX: Int
         get() = sp.getInt("overlay_x", 0)

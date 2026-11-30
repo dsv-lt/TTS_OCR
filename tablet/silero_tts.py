@@ -70,7 +70,7 @@ class SileroOnnxTTS:
         version: str = "v5_6_ru",
         speaker: str = "eugene",
         lower_memory: bool = False,
-        sentence_pause_sec: float = 0.15,
+        sentence_pause_sec: float = 0.06,
         engine: Any | None = None,
     ) -> None:
         self.version = version

@@ -71,7 +71,7 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Arknights TTS OCR (Silero v5.6)"
+            text = "Arknights TTS OCR v1.0.2 (Silero v5.6)"
             textSize = 20f
         }
         root.addView(title)
@@ -325,7 +325,7 @@ class MainActivity : Activity() {
                 }
                 return@Thread
             }
-            val res = TermuxLauncher.ensureServerReady(this, prefs, maxWaitMs = 30000L)
+            val res = TermuxLauncher.ensureServerReady(this, prefs, maxWaitMs = 55000L)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (res.isSuccess && res.getOrNull() == true) {

@@ -91,7 +91,7 @@ object TermuxLauncher {
     fun ensureServerReady(
         context: Context,
         prefs: Prefs,
-        maxWaitMs: Long = 35000L,
+        maxWaitMs: Long = 55000L,
         isCancelled: () -> Boolean = { false }
     ): Result<Boolean> {
         if (isServerHealthy(prefs.serverUrl)) {
@@ -101,7 +101,9 @@ object TermuxLauncher {
         if (launchRes.isFailure) {
             return Result.failure(launchRes.exceptionOrNull() ?: RuntimeException("Не удалось запустить Termux."))
         }
-        val deadline = System.currentTimeMillis() + maxWaitMs
+        val startedAt = System.currentTimeMillis()
+        val deadline = startedAt + maxWaitMs
+        var retried = false
         while (System.currentTimeMillis() < deadline) {
             if (isCancelled()) {
                 return Result.success(false)
@@ -109,12 +111,20 @@ object TermuxLauncher {
             if (isServerHealthy(prefs.serverUrl)) {
                 return Result.success(true)
             }
+            if (!retried && (System.currentTimeMillis() - startedAt) >= 18000L) {
+                retried = true
+                startTermuxServer(context, prefs)
+            }
             try {
                 Thread.sleep(600L)
             } catch (_: InterruptedException) {
                 return Result.success(false)
             }
         }
-        return Result.failure(RuntimeException("Сервер в Termux не ответил за ${maxWaitMs / 1000} с."))
+        return Result.failure(
+            RuntimeException(
+                "Сервер в Termux не ответил за ${maxWaitMs / 1000} с. Проверьте ~/TTS_OCR/server.log в Termux."
+            )
+        )
     }
 }

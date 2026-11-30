@@ -232,10 +232,13 @@ def assemble_dialogue(lines: list[OCRLine], known_speakers: set[str] | None = No
     if len(texts) >= 2:
         known = known_speakers or set()
         for idx in range(len(texts) - 1):
-            candidate = texts[idx].strip(" :;-–—")
-            if not candidate or len(candidate.split()) > 2:
+            raw_line = texts[idx].strip()
+            if raw_line.endswith((".", "!", "?", ",")):
                 continue
-            is_known = candidate.lower() in known or get_character_gender(candidate) is not None
+            candidate = raw_line.strip(" :;-–—")
+            if not candidate or len(candidate) > 32 or len(candidate.split()) > 3:
+                continue
+            is_known = candidate.lower() in known or get_character_gender(candidate, fuzzy=True) is not None
             if is_known:
                 body_parts = texts[:idx] + texts[idx + 1 :]
                 rest = " ".join(body_parts).strip()
@@ -484,7 +487,7 @@ class OCRWatcher:
         lang: str = "rus+eng",
         psm: int = 6,
         ocr_model_dir: str | Path | None = None,
-        det_max_side: int = 960,
+        det_max_side: int = 640,
     ) -> None:
         if engine not in {"ppocr", "tesseract"}:
             raise ValueError(f"Неизвестный OCR-движок: '{engine}'")
@@ -692,8 +695,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--det-max-side",
         type=int,
-        default=960,
-        help="Максимальная сторона кадра для детектора PP-OCRv5 (по умолчанию 960)",
+        default=640,
+        help="Максимальная сторона кадра для детектора PP-OCRv5 (по умолчанию 640)",
     )
     parser.add_argument(
         "--min-confidence",

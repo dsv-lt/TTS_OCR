@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import hmac
 import io
 import json
@@ -21,9 +22,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from arknights_dict.character_genders import all_known_character_names, get_character_gender  # noqa: E402
+from arknights_dict.character_genders import all_known_character_names, match_character_name  # noqa: E402
 from arknights_dict.text_processor import ArknightsTextProcessor  # noqa: E402
-from tablet.silero_tts import SileroOnnxTTS  # noqa: E402
+from tablet.silero_tts import SileroOnnxTTS, split_sentences  # noqa: E402
 
 if TYPE_CHECKING:  # pragma: no cover
     from tablet.ocr_watcher import OCRWatcher
@@ -61,6 +62,12 @@ def _is_allowed_origin(origin: str | None) -> bool:
     return parsed.hostname in LOCAL_ORIGIN_HOSTS
 
 
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    """HTTP-сервер с SO_REUSEADDR для быстрого перезапуска на том же порту."""
+
+    allow_reuse_address = True
+
+
 class TTSServiceState:
     """Потокобезопасное состояние сервера (Silero ONNX + PP-OCRv5 ONNX + словарь Arknights + LRU-кэш)."""
 
@@ -77,6 +84,7 @@ class TTSServiceState:
         ocr_watcher: "OCRWatcher | None" = None,
         ocr_factory: Callable[[], "OCRWatcher"] | None = None,
         api_token: str | None = None,
+        unknown_speakers_log: Path | None = None,
     ) -> None:
         self.tts = tts
         self.processor = processor
@@ -90,8 +98,32 @@ class TTSServiceState:
         self.ocr_watcher = ocr_watcher
         self._ocr_factory = ocr_factory
         self.api_token = api_token.strip() if api_token and api_token.strip() else None
+        self.unknown_speakers_log = unknown_speakers_log
+        self._unknown_speakers_seen: set[str] = self._load_unknown_speakers_seen()
         self._cache: OrderedDict[tuple[str, float, str], bytes] = OrderedDict()
         self.lock = threading.Lock()
+        self.ocr_lock = threading.Lock()
+
+    def _load_unknown_speakers_seen(self) -> set[str]:
+        if self.unknown_speakers_log is None or not self.unknown_speakers_log.is_file():
+            return set()
+        return {
+            line.strip().lower()
+            for line in self.unknown_speakers_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+
+    def _record_unknown_speaker(self, raw_name: str) -> None:
+        if self.unknown_speakers_log is None:
+            return
+        cleaned = raw_name.strip()
+        norm = cleaned.lower()
+        if not (2 <= len(cleaned) <= 28) or norm in self._unknown_speakers_seen:
+            return
+        self._unknown_speakers_seen.add(norm)
+        self.unknown_speakers_log.parent.mkdir(parents=True, exist_ok=True)
+        with self.unknown_speakers_log.open("a", encoding="utf-8") as f:
+            f.write(f"{cleaned}\n")
 
     def known_speakers_set(self) -> set[str]:
         """Возвращает объединённый набор известных имён персонажей (из кода и JSON)."""
@@ -102,10 +134,53 @@ class TTSServiceState:
         with self.lock:
             self.processor.reload()
             self.character_voices = load_character_voices(self.character_voices_path)
-            if self.ocr_watcher is not None:
-                self.ocr_watcher.known_speakers = self.known_speakers_set()
+            known = self.known_speakers_set()
+            with self.ocr_lock:
+                if self.ocr_watcher is not None:
+                    self.ocr_watcher.known_speakers = known
             self._cache.clear()
             return len(self.processor.stress_dict)
+
+    def resolve_dialogue_speaker_info(
+        self,
+        text: str,
+        explicit_speaker: str | None,
+        *,
+        male_speaker: str | None = None,
+        female_speaker: str | None = None,
+    ) -> tuple[str, str | None, str, str | None]:
+        """Подбирает голос по полу персонажа и возвращает (clean_text, speaker, raw_name, gender)."""
+        routing_enabled = (
+            self.auto_speaker
+            or bool(male_speaker and male_speaker.strip())
+            or bool(female_speaker and female_speaker.strip())
+        )
+        if not routing_enabled:
+            return text, explicit_speaker, "", None
+
+        match = DIALOGUE_PREFIX_RE.match(text)
+        if not match:
+            return text, explicit_speaker, "", None
+
+        raw_name, body = match.group(1).strip(), match.group(2).strip()
+        if not body or body.startswith("//"):
+            return text, explicit_speaker, "", None
+
+        matched = match_character_name(raw_name, fuzzy=True)
+        if matched is not None:
+            _, gender = matched
+            if gender == "male":
+                chosen = male_speaker.strip() if male_speaker and male_speaker.strip() else self.male_speaker
+                return body, chosen, raw_name, "male"
+            chosen = female_speaker.strip() if female_speaker and female_speaker.strip() else self.female_speaker
+            return body, chosen, raw_name, "female"
+
+        mapped = self.character_voices.get(raw_name.lower())
+        if mapped:
+            return body, mapped, raw_name, "custom"
+
+        self._record_unknown_speaker(raw_name)
+        return text, explicit_speaker, raw_name, None
 
     def resolve_dialogue_speaker(
         self,
@@ -115,28 +190,14 @@ class TTSServiceState:
         male_speaker: str | None = None,
         female_speaker: str | None = None,
     ) -> tuple[str, str | None]:
-        """При auto_speaker=True подбирает мужской/женский голос по имени персонажа в 'Имя: реплика'."""
-        if not self.auto_speaker:
-            return text, explicit_speaker
-
-        match = DIALOGUE_PREFIX_RE.match(text)
-        if not match:
-            return text, explicit_speaker
-
-        raw_name, body = match.group(1).strip(), match.group(2).strip()
-        if not body or body.startswith("//"):
-            return text, explicit_speaker
-
-        gender = get_character_gender(raw_name)
-        if gender == "male":
-            return body, (male_speaker.strip() if male_speaker and male_speaker.strip() else self.male_speaker)
-        if gender == "female":
-            return body, (female_speaker.strip() if female_speaker and female_speaker.strip() else self.female_speaker)
-
-        mapped = self.character_voices.get(raw_name.lower())
-        if mapped:
-            return body, mapped
-        return text, explicit_speaker
+        """Подбирает мужской/женский голос по имени персонажа в 'Имя: реплика'."""
+        clean_text, routed_speaker, _, _ = self.resolve_dialogue_speaker_info(
+            text,
+            explicit_speaker,
+            male_speaker=male_speaker,
+            female_speaker=female_speaker,
+        )
+        return clean_text, routed_speaker
 
     def _synthesize_cached_locked(
         self,
@@ -216,9 +277,58 @@ class TTSServiceState:
 
     def reset_ocr(self) -> None:
         """Сбрасывает историю распознанных кадров OCR."""
-        with self.lock:
+        with self.ocr_lock:
             if self.ocr_watcher is not None:
                 self.ocr_watcher.reset()
+
+    def recognize_ocr_frame(
+        self,
+        image_bytes: bytes,
+        *,
+        speaker: str | None = None,
+        male_speaker: str | None = None,
+        female_speaker: str | None = None,
+        reset: bool = False,
+    ) -> dict[str, Any] | None:
+        """Распознаёт кадр экрана, подбирает голос по полу и возвращает разбитые предложения."""
+        rgb_frame = _open_rgb_image(image_bytes)
+
+        with self.ocr_lock:
+            watcher = self._get_ocr_watcher_locked()
+            if reset:
+                watcher.reset()
+            phrase = watcher.step(rgb_frame)
+            if not phrase or not phrase.strip():
+                return None
+
+        if len(phrase) > MAX_TTS_TEXT_CHARS:
+            phrase = phrase[:MAX_TTS_TEXT_CHARS]
+
+        with self.lock:
+            clean_text, routed_speaker, detected_name, detected_gender = self.resolve_dialogue_speaker_info(
+                phrase,
+                speaker,
+                male_speaker=male_speaker,
+                female_speaker=female_speaker,
+            )
+            active_speaker = self.tts.resolve_speaker(routed_speaker)
+
+        sentences = split_sentences(clean_text, max_len=180) or [clean_text]
+        preview = clean_text.replace("\n", " ")[:80]
+        sys.stdout.write(
+            f"[OCR] character='{detected_name or '-'}' gender='{detected_gender or '-'}' "
+            f"voice='{active_speaker}' sentences={len(sentences)} text='{preview}'\n"
+        )
+        sys.stdout.flush()
+        return {
+            "status": "spoken",
+            "raw_text": phrase,
+            "text": clean_text,
+            "character": detected_name,
+            "gender": detected_gender or "",
+            "speaker": active_speaker,
+            "sentences": sentences,
+        }
 
     def process_ocr_frame(
         self,
@@ -233,15 +343,23 @@ class TTSServiceState:
         """Распознаёт кадр экрана и при появлении новой реплики синтезирует WAV."""
         rgb_frame = _open_rgb_image(image_bytes)
 
-        with self.lock:
+        with self.ocr_lock:
             watcher = self._get_ocr_watcher_locked()
             if reset:
                 watcher.reset()
             phrase = watcher.step(rgb_frame)
             if not phrase or not phrase.strip():
                 return None, "", ""
-            if len(phrase) > MAX_TTS_TEXT_CHARS:
-                phrase = phrase[:MAX_TTS_TEXT_CHARS]
+
+        if len(phrase) > MAX_TTS_TEXT_CHARS:
+            phrase = phrase[:MAX_TTS_TEXT_CHARS]
+        with self.lock:
+            clean_text, _, detected_name, detected_gender = self.resolve_dialogue_speaker_info(
+                phrase,
+                speaker,
+                male_speaker=male_speaker,
+                female_speaker=female_speaker,
+            )
             wav_bytes, active_speaker = self._synthesize_cached_locked(
                 phrase,
                 speed=speed,
@@ -249,7 +367,13 @@ class TTSServiceState:
                 male_speaker=male_speaker,
                 female_speaker=female_speaker,
             )
-            return wav_bytes, phrase, active_speaker
+        preview = clean_text.replace("\n", " ")[:80]
+        sys.stdout.write(
+            f"[OCR] character='{detected_name or '-'}' gender='{detected_gender or '-'}' "
+            f"voice='{active_speaker}' text='{preview}'\n"
+        )
+        sys.stdout.flush()
+        return wav_bytes, phrase, active_speaker
 
 
 def _parse_float_param(value: str | None, default: float = 1.0) -> float:
@@ -338,6 +462,7 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
                     "GET /",
                     "GET /health",
                     "GET|POST /tts",
+                    "POST /ocr",
                     "POST /ocr-tts",
                     "POST /ocr-reset",
                     "POST /reload-dict",
@@ -411,6 +536,38 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
             if parsed.path == "/ocr-reset":
                 state.reset_ocr()
                 self._send_json(HTTPStatus.OK, {"status": "reset"})
+                return
+
+            if parsed.path == "/ocr":
+                raw_bytes = self._read_bounded_body(MAX_OCR_IMAGE_BYTES)
+                if raw_bytes is None:
+                    return
+                if not raw_bytes:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Пустое тело изображения"})
+                    return
+                speaker = (params.get("speaker") or params.get("voice") or [None])[0]
+                male_speaker = (params.get("male_speaker") or [None])[0]
+                female_speaker = (params.get("female_speaker") or [None])[0]
+                reset_flag = params.get("reset", ["0"])[0].lower() in {"1", "true", "yes"}
+                try:
+                    result = state.recognize_ocr_frame(
+                        raw_bytes,
+                        speaker=speaker,
+                        male_speaker=male_speaker,
+                        female_speaker=female_speaker,
+                        reset=reset_flag,
+                    )
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Ошибка обработки кадра: {exc}"})
+                    return
+
+                if result is None:
+                    self.send_response(HTTPStatus.NO_CONTENT)
+                    self.send_header("X-OCR-Status", "unchanged")
+                    self.end_headers()
+                    return
+
+                self._send_json(HTTPStatus.OK, result)
                 return
 
             if parsed.path == "/ocr-tts":
@@ -538,18 +695,19 @@ def main() -> int:
     )
     parser.add_argument(
         "--auto-speaker",
-        action="store_true",
-        help="Автоматически переключать мужской/женский голос по префиксу 'Имя: текст'",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Автоматически переключать мужской/женский голос по префиксу 'Имя: текст' (по умолчанию включено)",
     )
     parser.add_argument(
         "--enable-ocr",
         action="store_true",
-        help="Предзагрузить PP-OCRv5 ONNX при старте для эндпоинта POST /ocr-tts",
+        help="Предзагрузить PP-OCRv5 ONNX при старте для эндпоинтов POST /ocr и POST /ocr-tts",
     )
     parser.add_argument("--ocr-model-dir", type=Path, default=None, help="Каталог моделей PP-OCRv5 ONNX")
     parser.add_argument("--ocr-min-confidence", type=float, default=0.60, help="Минимальная уверенность OCR (0..1)")
     parser.add_argument("--ocr-pixel-diff", type=float, default=0.005, help="Порог изменения кадра OCR (0..1)")
-    parser.add_argument("--ocr-det-max-side", type=int, default=960, help="Макс. сторона детектора PP-OCRv5")
+    parser.add_argument("--ocr-det-max-side", type=int, default=640, help="Макс. сторона детектора PP-OCRv5")
     parser.add_argument(
         "--default-speed",
         type=float,
@@ -559,8 +717,8 @@ def main() -> int:
     parser.add_argument(
         "--sentence-pause",
         type=float,
-        default=0.15,
-        help="Пауза между предложениями в секундах (по умолчанию 0.15)",
+        default=0.06,
+        help="Пауза между предложениями в секундах (по умолчанию 0.06)",
     )
     parser.add_argument("--cache-size", type=int, default=128, help="Размер LRU-кэша фраз (0 — отключить)")
     parser.add_argument("--api-token", default="", help="Необязательный токен для заголовка X-API-Token")
@@ -572,21 +730,29 @@ def main() -> int:
         default=PROJECT_ROOT / "unknown_words.txt",
         help="Файл для записи незнакомых имён с заглавной буквы",
     )
+    parser.add_argument(
+        "--unknown-speakers-log",
+        type=Path,
+        default=PROJECT_ROOT / "unknown_speakers.txt",
+        help="Файл для записи имён говорящих персонажей, отсутствующих в базе пола",
+    )
     args = parser.parse_args()
 
-    tts = SileroOnnxTTS(
-        model_dir=args.silero_model_dir,
-        version=args.silero_version,
-        speaker=args.speaker,
-        lower_memory=args.lower_memory,
-        sentence_pause_sec=max(0.0, args.sentence_pause),
-    )
     processor = ArknightsTextProcessor(
         dict_dir=args.dict_dir,
         unknown_words_log=args.unknown_log,
     )
     extra_voices = load_character_voices(args.character_voices)
     known_names = all_known_character_names() | set(extra_voices.keys())
+
+    def _build_tts() -> SileroOnnxTTS:
+        return SileroOnnxTTS(
+            model_dir=args.silero_model_dir,
+            version=args.silero_version,
+            speaker=args.speaker,
+            lower_memory=args.lower_memory,
+            sentence_pause_sec=max(0.0, args.sentence_pause),
+        )
 
     def _build_ocr_watcher() -> "OCRWatcher":
         from tablet.ocr_watcher import OCRWatcher, parse_crop_box
@@ -604,7 +770,16 @@ def main() -> int:
         watcher._ensure_ppocr()
         return watcher
 
-    ocr_watcher = _build_ocr_watcher() if args.enable_ocr else None
+    if args.enable_ocr:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tts_fut = pool.submit(_build_tts)
+            ocr_fut = pool.submit(_build_ocr_watcher)
+            tts = tts_fut.result()
+            ocr_watcher = ocr_fut.result()
+    else:
+        tts = _build_tts()
+        ocr_watcher = None
+
     state = TTSServiceState(
         tts=tts,
         processor=processor,
@@ -617,9 +792,10 @@ def main() -> int:
         ocr_watcher=ocr_watcher,
         ocr_factory=_build_ocr_watcher,
         api_token=args.api_token or None,
+        unknown_speakers_log=args.unknown_speakers_log,
     )
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    server = ReusableThreadingHTTPServer((args.host, args.port), make_handler(state))
     print(
         f"TTS-сервер (Silero {args.silero_version}) запущен на http://{args.host}:{args.port} "
         f"(по умолчанию: {tts.default_speaker}, М: {state.male_speaker}, Ж: {state.female_speaker}, "

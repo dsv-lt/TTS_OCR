@@ -1,0 +1,9 @@
+onnxruntime>=1.17.0
+numpy>=1.26.0
+num2words>=0.5.13
+
+# Также установите движок Silero ONNX без лишних зависимостей:
+#   pip install --no-deps "git+https://github.com/some1-in-here/silero-tts-onnx.git@v0.10.0"
+# Опционально:
+#   soundfile>=0.12.1   # только для прямого CLI `silero-onnx ... -o out.wav`
+#   pymorphy3>=2.0.0    # для автогенерации русских падежей в arknights_dict/build_dict.py

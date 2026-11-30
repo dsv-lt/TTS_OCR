@@ -1,0 +1,67 @@
+# Автономный русский TTS для Arknights и OCR-текста (Silero v5.6 ONNX)
+
+> Архив первоначального пайплайна обучения Piper VITS вынесен в отдельный репозиторий: https://github.com/dsv-lt/TTS_Legacy.
+
+---
+
+## О проекте
+
+Лёгкий полностью офлайн синтезатор речи для чтения русского текста по **Arknights** и распознанного с экрана OCR-текста на Android (через Termux + системный TTS-мост) и на ПК (Intel / AMD CPU) поверх **Silero TTS v5.6 ONNX** (`48 кГц`, без PyTorch).
+
+### Что решает проект
+1. **Словарь произношения Arknights (`arknights_dict/`):**
+   - `replacements.json` — транскрипция латиницы, имён, фракций и аббревиатур (`Rhodes Island` → `Р+одос +Айлэнд`, `Dr. Kal'tsit` → `Д+октор Кальц+ит`, `L.G.D.` → `Эл Джи Ди`, `W` → `Ви`).
+   - `regex_rules.json` — регулярные правила для сложных падежных основ (`Ориджиниума`, `Родос Айленде`, `Чернобогу`).
+   - `arknights_stress_dict.json` — развёрнутый словарь ударений (`1558` словоформ), собираемый из `base_terms.json` через `build_dict.py`.
+   - Автоматический сбор незнакомых имён собственных с заглавной буквы в `unknown_words.txt` и горячая перезагрузка словаря по `POST /reload-dict`.
+2. **Локальный HTTP TTS-сервер (`tablet/tts_server.py` + `tablet/silero_tts.py`):**
+   - Работает исключительно на `onnxruntime` + `numpy` + `num2words` через `silero-onnx-tts` (`v5_6_ru`), **без PyTorch, без GPU и без сборки Rust**.
+   - 5 студийных русских голосов (`48 кГц`): `eugene`, `aidar`, `xenia`, `baya`, `kseniya`.
+   - Встроенный в Silero v5.6 расстановщик ударений и омографов для обычных слов при полном приоритете явных `+`-ударений из словаря Arknights.
+   - Плавная регулировка скорости речи через SSML `<prosody rate="...">` и паузы между предложениями.
+3. **Интеграция с Android (`tablet/tts_server_plugin.js`):**
+   - Плагин для **TTS Server 0.9** (Rhino JS + `EditorJS`), позволяющий озвучивать текст с экрана («Озвучивание при нажатии» / OCR на YouTube), браузер и читалки любым из 5 голосов Silero.
+
+---
+
+## Структура репозитория
+
+| Путь | Назначение |
+| :--- | :--- |
+| [`arknights_dict/`](arknights_dict/GLOSSARY_GUIDE.md) | Словарь ударений Arknights, очистка OCR, транслитерация латиницы, [`character_voices.json`](arknights_dict/character_voices.json) и `ArknightsTextProcessor` |
+| [`tablet/silero_tts.py`](tablet/silero_tts.py) | Обёртка над `silero-onnx-tts` (`v5_6_ru`, `48 кГц`, разбивка на фразы, SSML-скорость) |
+| [`tablet/tts_server.py`](tablet/tts_server.py) | Локальный HTTP-сервер (`GET /`, `/health`, `GET/POST /tts`, `POST /reload-dict`, LRU-кэш, `--auto-speaker`) |
+| [`tablet/setup_termux.sh`](tablet/setup_termux.sh) | Однокомандный установщик и обновитель зависимостей + `v5_6_ru` в Termux |
+| [`tablet/start_termux.sh`](tablet/start_termux.sh) | Скрипт запуска в Termux с `termux-wake-lock` |
+| [`tablet/tts_server_plugin.js`](tablet/tts_server_plugin.js) | Плагин для Android **TTS Server 0.9** |
+| [`tablet/ANDROID_SETUP.md`](tablet/ANDROID_SETUP.md) | Пошаговая инструкция установки и настройки на Android (Termux) |
+| [`PC_INTEL_AMD.md`](PC_INTEL_AMD.md) | Инструкция запуска на ПК с Intel / AMD (Windows / Linux, CPU) |
+| [`tests/`](tests/test_text_processor.py) | Модульные тесты словаря, обёртки Silero и HTTP-сервера |
+
+---
+
+## Быстрый старт
+
+- **Android (Termux + TTS Server):** подробная инструкция в [`tablet/ANDROID_SETUP.md`](tablet/ANDROID_SETUP.md).
+- **ПК (Windows / Linux, без GPU):** подробная инструкция в [`PC_INTEL_AMD.md`](PC_INTEL_AMD.md).
+
+```bash
+pip install -r requirements.txt
+pip install --no-deps "git+https://github.com/some1-in-here/silero-tts-onnx.git@v0.10.0"
+silero-onnx models download v5_6_ru
+
+python3 tablet/tts_server.py --speaker eugene
+```
+
+## Пополнение словаря и тесты
+
+```bash
+# Пересобрать словарь падежей после правок в arknights_dict/base_terms.json
+python3 arknights_dict/build_dict.py
+
+# Обновить словарь работающего сервера без перезапуска
+curl -X POST http://127.0.0.1:5000/reload-dict
+
+# Запустить модульные тесты
+python3 -m unittest discover -s tests -v
+```

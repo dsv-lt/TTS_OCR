@@ -1,0 +1,28 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Generated audio and caches
+/cache/
+/logs/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.onnx
+*.ckpt
+*.pt
+*.pth
+
+# Runtime logs and secrets
+unknown_words.txt
+.env
+.DS_Store
+
+# Keep dictionary JSONs tracked
+!arknights_dict/*.json

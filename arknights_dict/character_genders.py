@@ -10,8 +10,45 @@ Gender = Literal["male", "female"]
 
 _BRACKET_TAIL_RE = re.compile(r"\s*[\(\[].*?[\)\]]\s*$")
 
+_GENERIC_NPC_ROLES: dict[str, Gender] = {
+    "солдат": "male",
+    "охранник": "male",
+    "гвардеец": "male",
+    "офицер": "male",
+    "командир": "male",
+    "старик": "male",
+    "мужчина": "male",
+    "учёный": "male",
+    "ученый": "male",
+    "рыцарь": "male",
+    "инквизитор": "male",
+    "наёмник": "male",
+    "наемник": "male",
+    "стражник": "male",
+    "священник": "male",
+    "монах": "male",
+    "курьер": "male",
+    "горожанин": "male",
+    "житель": "male",
+    "девушка": "female",
+    "девочка": "female",
+    "женщина": "female",
+    "медсестра": "female",
+    "старуха": "female",
+    "горожанка": "female",
+    "жительница": "female",
+    "оперативница": "female",
+    "монахиня": "female",
+    "ведьма": "female",
+    "герцогиня": "female",
+    "королева": "female",
+    "принцесса": "female",
+    "горничная": "female",
+}
+
 
 CHARACTER_GENDERS: dict[str, Gender] = {
+    **_GENERIC_NPC_ROLES,
     # Мужские персонажи и роли
     "доктор": "male",
     "doctor": "male",
@@ -90,8 +127,6 @@ CHARACTER_GENDERS: dict[str, Gender] = {
     "midnight": "male",
     "нуар корн": "male",
     "noir corne": "male",
-    "курьер": "male",
-    "courier": "male",
     "ансел": "male",
     "ansel": "male",
     "элизиум": "male",
@@ -101,23 +136,10 @@ CHARACTER_GENDERS: dict[str, Gender] = {
     "зоо": "male",
     "зуо ле": "male",
     "zuo le": "male",
-    "солдат": "male",
-    "охранник": "male",
-    "гвардеец": "male",
-    "офицер": "male",
-    "командир": "male",
-    "старик": "male",
-    "мужчина": "male",
-    "учёный": "male",
-    "ученый": "male",
-    "рыцарь": "male",
-    "инквизитор": "male",
-    "наёмник": "male",
-    "наемник": "male",
-    "стражник": "male",
-    "священник": "male",
-    "монах": "male",
-    "горожанин": "male",
+    "алекс": "male",
+    "alex": "male",
+    "череполом": "male",
+    "skullshatterer": "male",
     # Женские персонажи и роли
     "амия": "female",
     "amiya": "female",
@@ -274,19 +296,29 @@ CHARACTER_GENDERS: dict[str, Gender] = {
     "голдэнглоу": "female",
     "goldenglow": "female",
     "терапия": "female",
-    "девушка": "female",
-    "девочка": "female",
-    "женщина": "female",
-    "медсестра": "female",
-    "старуха": "female",
-    "горожанка": "female",
-    "оперативница": "female",
-    "монахиня": "female",
-    "ведьма": "female",
-    "герцогиня": "female",
-    "королева": "female",
-    "принцесса": "female",
-    "горничная": "female",
+    "миша": "female",
+    "misha": "female",
+    "франка": "female",
+    "franka": "female",
+    "лискарм": "female",
+    "liskarm": "female",
+    "джессика": "female",
+    "jessica": "female",
+    "доберман": "female",
+    "доберманн": "female",
+    "dobermann": "female",
+    "кроос": "female",
+    "kroos": "female",
+    "фэнг": "female",
+    "fang": "female",
+    "бигл": "female",
+    "beagle": "female",
+    "хибискус": "female",
+    "hibiscus": "female",
+    "лава": "female",
+    "lava": "female",
+    "проджект ред": "female",
+    "red": "female",
 }
 
 
@@ -306,6 +338,10 @@ def get_character_gender(name: str) -> Gender | None:
     base = _BRACKET_TAIL_RE.sub("", norm).strip()
     if base and base in CHARACTER_GENDERS:
         return CHARACTER_GENDERS[base]
+
+    first_token = (base or norm).split(" ", 1)[0]
+    if first_token in _GENERIC_NPC_ROLES:
+        return _GENERIC_NPC_ROLES[first_token]
     return None
 
 

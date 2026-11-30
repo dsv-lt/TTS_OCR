@@ -190,9 +190,11 @@ class ArknightsTextProcessor:
                 raw_replacements = json.load(f)
 
         # Более длинные ключи заменяются первыми, чтобы составные термины не разбивались.
+        # Короткие аббревиатуры в верхнем регистре (<= 3 символов, например W, RI)
+        # ищутся с учётом регистра, чтобы не задевать случайный строчный текст OCR.
         self.replacements = []
         for key in sorted(raw_replacements.keys(), key=len, reverse=True):
-            flags = 0 if len(key) == 1 else re.IGNORECASE
+            flags = 0 if (len(key) == 1 or (key.isupper() and len(key) <= 3)) else re.IGNORECASE
             pattern = re.compile(rf"(?<!\w){re.escape(key)}(?!\w)", flags)
             self.replacements.append((pattern, raw_replacements[key]))
 
@@ -220,6 +222,9 @@ class ArknightsTextProcessor:
                 if line.strip()
             )
 
+        if len(self._logged_unknown) >= 5000:
+            return
+
         new_words: list[str] = []
         for match in re.finditer(r"(?<![А-Яа-яЁё+])[А-ЯЁ][а-яё]{2,}(?![А-Яа-яЁё+])", text):
             start = match.start()
@@ -241,10 +246,13 @@ class ArknightsTextProcessor:
                 new_words.append(word)
 
         if new_words:
-            self.unknown_words_log.parent.mkdir(parents=True, exist_ok=True)
-            with self.unknown_words_log.open("a", encoding="utf-8") as f:
-                for word in new_words:
-                    f.write(f"{word}\n")
+            remaining = max(0, 5000 - (len(self._logged_unknown) - len(new_words)))
+            to_write = new_words[:remaining]
+            if to_write:
+                self.unknown_words_log.parent.mkdir(parents=True, exist_ok=True)
+                with self.unknown_words_log.open("a", encoding="utf-8") as f:
+                    for word in to_write:
+                        f.write(f"{word}\n")
 
     def _apply_replacements(self, text: str) -> str:
         for pattern, replacement in self.replacements:

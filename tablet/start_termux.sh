@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="/data/data/com.termux/files/usr/bin:${PATH:-}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [ ! -t 1 ]; then
+  exec >> "${PROJECT_DIR}/server.log" 2>&1
+  echo "=== Запуск из Termux RUN_COMMAND: $(date -Iseconds 2>/dev/null || date) ==="
+fi
 
 if command -v termux-wake-lock >/dev/null 2>&1; then
   termux-wake-lock || true

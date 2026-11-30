@@ -38,6 +38,7 @@ from tablet.ppocr_onnx import (  # noqa: E402
     ctc_greedy_decode,
     extract_boxes_from_prob_map,
     load_character_dict,
+    verify_file_sha256,
 )
 from tablet.silero_tts import SileroOnnxTTS  # noqa: E402
 from tablet.tts_server import TTSServiceState, make_handler  # noqa: E402
@@ -218,18 +219,31 @@ class TestOCRWatcher(unittest.TestCase):
         self.assertEqual(len(boxes), 2)
         self.assertLess(boxes[0][1], boxes[1][1])
 
-        # Тест фильтрации кнопок UI и сборки диалога с авто-спикером.
+        # Тест фильтрации русских и английских кнопок UI, а также спикера после верхнего заголовка.
         speakers = load_known_speakers(PROJECT_ROOT / "arknights_dict" / "character_voices.json")
         raw_lines = [
             OCRLine("AUTO SKIP", 0.98, (500, 10, 620, 30)),
+            OCRLine("АВТО ПРОПУСК", 0.99, (480, 10, 620, 35)),
+            OCRLine("ПОДПИСАТЬСЯ", 0.99, (10, 30, 150, 50)),
+            OCRLine("Глава 14", 0.98, (40, 60, 180, 85)),
             OCRLine("Кальцит", 0.99, (40, 210, 140, 235)),
             OCRLine("Мы выдвигаемся в Каздель.", 0.96, (40, 240, 420, 270)),
             OCRLine("12:34 / 45:00", 0.99, (10, 300, 120, 318)),
             OCRLine("шумный артефакт", 0.40, (200, 50, 300, 70)),
         ]
         kept = filter_ui_lines(raw_lines, min_confidence=0.60)
-        self.assertEqual([ln.text for ln in kept], ["Кальцит", "Мы выдвигаемся в Каздель."])
-        self.assertEqual(assemble_dialogue(kept, known_speakers=speakers), "Кальцит: Мы выдвигаемся в Каздель.")
+        self.assertEqual([ln.text for ln in kept], ["Глава 14", "Кальцит", "Мы выдвигаемся в Каздель."])
+        self.assertEqual(assemble_dialogue(kept, known_speakers=speakers), "Кальцит: Глава 14 Мы выдвигаемся в Каздель.")
+
+        # Проверка SHA-256 верификации файлов моделей.
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "test.bin"
+            sample.write_bytes(b"arknights")
+            expected = hashlib.sha256(b"arknights").hexdigest()
+            self.assertTrue(verify_file_sha256(sample, expected))
+            self.assertFalse(verify_file_sha256(sample, "0" * 64))
 
         # Тест полноэкранного OCRWatcher в режиме ppocr.
         frame1 = _make_dark_scene_with_white_box(rect=(30, 30, 260, 60), noise_seed=1)

@@ -12,6 +12,7 @@ object TermuxLauncher {
     const val RUN_COMMAND_PERMISSION = "com.termux.permission.RUN_COMMAND"
     private const val ACTION_RUN_COMMAND = "com.termux.RUN_COMMAND"
     private const val SERVICE_RUN_COMMAND = "com.termux.app.RunCommandService"
+    private const val BASH_BIN_PATH = "/data/data/com.termux/files/usr/bin/bash"
     private const val START_SCRIPT_PATH = "/data/data/com.termux/files/home/TTS_OCR/tablet/start_termux.sh"
 
     fun isTermuxInstalled(context: Context): Boolean {
@@ -62,10 +63,11 @@ object TermuxLauncher {
 
         val intent = Intent(ACTION_RUN_COMMAND).apply {
             setClassName(TERMUX_PACKAGE, SERVICE_RUN_COMMAND)
-            putExtra("com.termux.RUN_COMMAND_PATH", START_SCRIPT_PATH)
+            putExtra("com.termux.RUN_COMMAND_PATH", BASH_BIN_PATH)
             putExtra(
                 "com.termux.RUN_COMMAND_ARGUMENTS",
                 arrayOf(
+                    START_SCRIPT_PATH,
                     prefs.defaultSpeaker,
                     "--auto-speaker",
                     "--enable-ocr",

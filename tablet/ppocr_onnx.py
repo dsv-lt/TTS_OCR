@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -24,18 +25,21 @@ DEFAULT_MODEL_DIR = Path(
     os.environ.get("TTS_OCR_MODEL_DIR", str(Path.home() / ".local" / "share" / "tts-ocr" / "ppocrv5"))
 )
 
-PPOCR_MODEL_FILES: dict[str, tuple[str, int]] = {
+PPOCR_MODEL_FILES: dict[str, tuple[str, int, str]] = {
     "det.onnx": (
         "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/main/inference.onnx",
         100_000,
+        "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
     ),
     "rec.onnx": (
         "https://huggingface.co/PaddlePaddle/eslav_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx",
         100_000,
+        "b3018ef2b09a0250b6e0c8e871c927098363e5fd4df890cc68e8358eb0aaf1bd",
     ),
     "rec.yml": (
         "https://huggingface.co/PaddlePaddle/eslav_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml",
         500,
+        "025039bac23eb4a308efcefa4d58eab3af440767815c6ba6938468bf6353ee5a",
     ),
 }
 
@@ -52,28 +56,59 @@ class OCRLine:
     box: tuple[int, int, int, int]  # (x1, y1, x2, y2)
 
 
-def _download_file(url: str, dest: Path, min_bytes: int) -> None:
+def verify_file_sha256(path: Path, expected_sha256: str) -> bool:
+    """Проверяет целостность файла по SHA-256."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower() == expected_sha256.lower()
+
+
+def _download_file(url: str, dest: Path, min_bytes: int, expected_sha256: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "TTS_OCR/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp, tmp_path.open("wb") as out:
-        shutil.copyfileobj(resp, out)
-    if tmp_path.stat().st_size < min_bytes:
+    curl_bin = shutil.which("curl")
+    if curl_bin:
+        proc = subprocess.run(
+            [curl_bin, "-4", "-fsSL", "--retry", "3", "--connect-timeout", "10", url, "-o", str(tmp_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            tmp_path.unlink(missing_ok=True)
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Ошибка загрузки {url} через curl: {err}")
+    else:
+        req = urllib.request.Request(url, headers={"User-Agent": "TTS_OCR/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp, tmp_path.open("wb") as out:
+            shutil.copyfileobj(resp, out)
+
+    if not tmp_path.is_file() or tmp_path.stat().st_size < min_bytes:
         tmp_path.unlink(missing_ok=True)
         raise RuntimeError(f"Скачанный файл слишком мал или повреждён: {url}")
+    if expected_sha256 and not verify_file_sha256(tmp_path, expected_sha256):
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Несовпадение контрольной суммы SHA-256 для {url}")
     tmp_path.replace(dest)
 
 
 def download_ppocr_models(model_dir: str | Path | None = None, force: bool = False) -> Path:
-    """Скачивает PP-OCRv5_mobile_det и eslav_PP-OCRv5_mobile_rec в model_dir."""
+    """Скачивает PP-OCRv5_mobile_det и eslav_PP-OCRv5_mobile_rec в model_dir с проверкой SHA-256."""
     target_dir = Path(model_dir) if model_dir else DEFAULT_MODEL_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
-    for filename, (url, min_bytes) in PPOCR_MODEL_FILES.items():
+    for filename, (url, min_bytes, expected_sha256) in PPOCR_MODEL_FILES.items():
         dest = target_dir / filename
-        if not force and dest.is_file() and dest.stat().st_size >= min_bytes:
+        if (
+            not force
+            and dest.is_file()
+            and dest.stat().st_size >= min_bytes
+            and verify_file_sha256(dest, expected_sha256)
+        ):
             continue
         print(f"Скачивание {filename} -> {dest} ...")
-        _download_file(url, dest, min_bytes=min_bytes)
+        _download_file(url, dest, min_bytes=min_bytes, expected_sha256=expected_sha256)
     return target_dir
 
 

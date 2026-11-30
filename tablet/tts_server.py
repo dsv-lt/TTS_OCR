@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+import hmac
 import io
 import json
 import re
@@ -12,10 +13,8 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import parse_qs, quote, urlparse
-
-from PIL import Image
 
 # Добавляем корень репозитория в sys.path при прямом запуске из Termux.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -24,11 +23,18 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from arknights_dict.character_genders import all_known_character_names, get_character_gender  # noqa: E402
 from arknights_dict.text_processor import ArknightsTextProcessor  # noqa: E402
-from tablet.ocr_watcher import OCRWatcher, parse_crop_box  # noqa: E402
 from tablet.silero_tts import SileroOnnxTTS  # noqa: E402
 
+if TYPE_CHECKING:  # pragma: no cover
+    from tablet.ocr_watcher import OCRWatcher
 
-DIALOGUE_PREFIX_RE = re.compile(r"^\s*([А-ЯЁа-яёA-Za-z'\s.-]{2,28})\s*:\s*(.+)$", re.DOTALL)
+
+DIALOGUE_PREFIX_RE = re.compile(r"^\s*([^\s:][^:]{0,31})\s*:\s*(.+)$", re.DOTALL)
+MAX_TTS_BODY_BYTES = 256 * 1024
+MAX_OCR_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_TTS_TEXT_CHARS = 4000
+MAX_IMAGE_PIXELS = 16_000_000
+LOCAL_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def load_character_voices(path: Path | None) -> dict[str, str]:
@@ -38,6 +44,21 @@ def load_character_voices(path: Path | None) -> dict[str, str]:
     with path.open("r", encoding="utf-8") as f:
         raw = json.load(f)
     return {str(k).strip().lower(): str(v).strip() for k, v in raw.items() if str(k).strip() and str(v).strip()}
+
+
+def _open_rgb_image(image_bytes: bytes) -> Any:
+    from PIL import Image
+
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        return img.convert("RGB")
+
+
+def _is_allowed_origin(origin: str | None) -> bool:
+    if not origin:
+        return True
+    parsed = urlparse(origin.strip())
+    return parsed.hostname in LOCAL_ORIGIN_HOSTS
 
 
 class TTSServiceState:
@@ -53,8 +74,9 @@ class TTSServiceState:
         default_speed: float = 1.0,
         male_speaker: str = "eugene",
         female_speaker: str = "xenia",
-        ocr_watcher: OCRWatcher | None = None,
-        ocr_factory: Callable[[], OCRWatcher] | None = None,
+        ocr_watcher: "OCRWatcher | None" = None,
+        ocr_factory: Callable[[], "OCRWatcher"] | None = None,
+        api_token: str | None = None,
     ) -> None:
         self.tts = tts
         self.processor = processor
@@ -67,6 +89,7 @@ class TTSServiceState:
         self.character_voices: dict[str, str] = load_character_voices(character_voices_path)
         self.ocr_watcher = ocr_watcher
         self._ocr_factory = ocr_factory
+        self.api_token = api_token.strip() if api_token and api_token.strip() else None
         self._cache: OrderedDict[tuple[str, float, str], bytes] = OrderedDict()
         self.lock = threading.Lock()
 
@@ -101,7 +124,7 @@ class TTSServiceState:
             return text, explicit_speaker
 
         raw_name, body = match.group(1).strip(), match.group(2).strip()
-        if not body:
+        if not body or body.startswith("//"):
             return text, explicit_speaker
 
         gender = get_character_gender(raw_name)
@@ -184,7 +207,7 @@ class TTSServiceState:
         )
         return wav_bytes
 
-    def _get_ocr_watcher_locked(self) -> OCRWatcher:
+    def _get_ocr_watcher_locked(self) -> "OCRWatcher":
         if self.ocr_watcher is None:
             if self._ocr_factory is None:
                 raise RuntimeError("OCR-наблюдатель не настроен на сервере.")
@@ -208,8 +231,7 @@ class TTSServiceState:
         reset: bool = False,
     ) -> tuple[bytes | None, str, str]:
         """Распознаёт кадр экрана и при появлении новой реплики синтезирует WAV."""
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            rgb_frame = img.convert("RGB")
+        rgb_frame = _open_rgb_image(image_bytes)
 
         with self.lock:
             watcher = self._get_ocr_watcher_locked()
@@ -218,6 +240,8 @@ class TTSServiceState:
             phrase = watcher.step(rgb_frame)
             if not phrase or not phrase.strip():
                 return None, "", ""
+            if len(phrase) > MAX_TTS_TEXT_CHARS:
+                phrase = phrase[:MAX_TTS_TEXT_CHARS]
             wav_bytes, active_speaker = self._synthesize_cached_locked(
                 phrase,
                 speed=speed,
@@ -257,7 +281,42 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(wav_bytes)
 
+        def _check_access(self, query_params: dict[str, list[str]]) -> bool:
+            if not _is_allowed_origin(self.headers.get("Origin")):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Запрос с постороннего Origin запрещён"})
+                return False
+            if state.api_token is not None:
+                provided = self.headers.get("X-API-Token") or (query_params.get("token") or [""])[0]
+                if not provided or not hmac.compare_digest(provided, state.api_token):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Требуется корректный X-API-Token"})
+                    return False
+            return True
+
+        def _read_bounded_body(self, max_bytes: int) -> bytes | None:
+            raw_len = self.headers.get("Content-Length", "0").strip()
+            try:
+                content_len = int(raw_len)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Некорректный Content-Length"})
+                return None
+            if content_len < 0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Отрицательный Content-Length"})
+                return None
+            if content_len > max_bytes:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"error": f"Размер тела превышает лимит {max_bytes} байт"},
+                )
+                return None
+            return self.rfile.read(content_len) if content_len > 0 else b""
+
         def _health_payload(self) -> dict[str, Any]:
+            with state.lock:
+                cache_items = len(state._cache)
+                dict_entries = len(state.processor.stress_dict)
+                char_voices = len(state.character_voices)
+                known_chars = len(state.known_speakers_set())
+                ocr_ready = state.ocr_watcher is not None or state._ocr_factory is not None
             return {
                 "status": "ok",
                 "engine": "silero",
@@ -270,11 +329,11 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
                 "default_speed": state.default_speed,
                 "sentence_pause": state.tts.sentence_pause_sec,
                 "auto_speaker": state.auto_speaker,
-                "ocr_enabled": state.ocr_watcher is not None or state._ocr_factory is not None,
-                "known_characters": len(state.known_speakers_set()),
-                "character_voices": len(state.character_voices),
-                "dict_entries": len(state.processor.stress_dict),
-                "cache_items": len(state._cache),
+                "ocr_enabled": ocr_ready,
+                "known_characters": known_chars,
+                "character_voices": char_voices,
+                "dict_entries": dict_entries,
+                "cache_items": cache_items,
                 "endpoints": [
                     "GET /",
                     "GET /health",
@@ -296,6 +355,12 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
             if not text.strip():
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Параметр text пуст"})
                 return
+            if len(text) > MAX_TTS_TEXT_CHARS:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"error": f"Длина текста превышает {MAX_TTS_TEXT_CHARS} символов"},
+                )
+                return
             wav_bytes, active_speaker = state.synthesize_cached_with_meta(
                 text,
                 speed=speed,
@@ -307,12 +372,15 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            params = parse_qs(parsed.query)
+            if not self._check_access(params):
+                return
+
             if parsed.path in {"/", "/health"}:
                 self._send_json(HTTPStatus.OK, self._health_payload())
                 return
 
             if parsed.path == "/tts":
-                params = parse_qs(parsed.query)
                 text = params.get("text", [""])[0]
                 speaker = (params.get("speaker") or params.get("voice") or [None])[0]
                 male_speaker = (params.get("male_speaker") or [None])[0]
@@ -331,6 +399,10 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            params = parse_qs(parsed.query)
+            if not self._check_access(params):
+                return
+
             if parsed.path == "/reload-dict":
                 count = state.reload_dictionaries()
                 self._send_json(HTTPStatus.OK, {"status": "reloaded", "dict_entries": count})
@@ -341,14 +413,13 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"status": "reset"})
                 return
 
-            content_len = int(self.headers.get("Content-Length", "0"))
-            raw_bytes = self.rfile.read(content_len) if content_len > 0 else b""
-
             if parsed.path == "/ocr-tts":
+                raw_bytes = self._read_bounded_body(MAX_OCR_IMAGE_BYTES)
+                if raw_bytes is None:
+                    return
                 if not raw_bytes:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Пустое тело изображения"})
                     return
-                params = parse_qs(parsed.query)
                 speed = _parse_float_param(params.get("speed", ["1.0"])[0], default=1.0)
                 speaker = (params.get("speaker") or params.get("voice") or [None])[0]
                 male_speaker = (params.get("male_speaker") or [None])[0]
@@ -387,6 +458,9 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Неизвестный маршрут"})
                 return
 
+            raw_bytes = self._read_bounded_body(MAX_TTS_BODY_BYTES)
+            if raw_bytes is None:
+                return
             raw_body = raw_bytes.decode("utf-8", errors="replace")
             ctype = self.headers.get("Content-Type", "").lower()
 
@@ -489,6 +563,7 @@ def main() -> int:
         help="Пауза между предложениями в секундах (по умолчанию 0.15)",
     )
     parser.add_argument("--cache-size", type=int, default=128, help="Размер LRU-кэша фраз (0 — отключить)")
+    parser.add_argument("--api-token", default="", help="Необязательный токен для заголовка X-API-Token")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=5000)
     parser.add_argument(
@@ -513,7 +588,9 @@ def main() -> int:
     extra_voices = load_character_voices(args.character_voices)
     known_names = all_known_character_names() | set(extra_voices.keys())
 
-    def _build_ocr_watcher() -> OCRWatcher:
+    def _build_ocr_watcher() -> "OCRWatcher":
+        from tablet.ocr_watcher import OCRWatcher, parse_crop_box
+
         watcher = OCRWatcher(
             crop_box=parse_crop_box("0.0,0.05,1.0,1.0"),
             engine="ppocr",
@@ -539,6 +616,7 @@ def main() -> int:
         female_speaker=args.female_speaker,
         ocr_watcher=ocr_watcher,
         ocr_factory=_build_ocr_watcher,
+        api_token=args.api_token or None,
     )
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))

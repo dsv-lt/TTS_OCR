@@ -14,6 +14,7 @@ import urllib.request
 import wave
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+import urllib.error
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -118,6 +119,12 @@ class TestArknightsSileroTTS(unittest.TestCase):
 
         ru_rhodes = proc.process("Мы прибыли на Родос Айленд вчера.")
         self.assertIn("Р+одос +Айлэнд", ru_rhodes)
+
+        # Короткие акронимы (RI, W) не должны срабатывать на строчные буквы.
+        case_sensitive = proc.process("RI и ri, W и w.")
+        self.assertIn("Эр +Ай", case_sensitive)
+        self.assertIn("Ви", case_sensitive)
+        self.assertNotIn("Эр +Ай и Эр +Ай", case_sensitive)
 
     def test_ocr_cleanup_and_unknown_latin_transliteration(self) -> None:
         cleaned = clean_ocr_text("► Мы при-\nбыли в го-\r\nрод! ■  |  Конец ")
@@ -333,6 +340,8 @@ class TestArknightsSileroTTS(unittest.TestCase):
         self.assertEqual(get_character_gender("Доктор"), "male")
         self.assertEqual(get_character_gender("  «Młynar» "), "male")
         self.assertEqual(get_character_gender("Нирл"), "female")
+        self.assertEqual(get_character_gender("Солдат Урсуса"), "male")
+        self.assertEqual(get_character_gender("Медсестра Родоса"), "female")
         self.assertIsNone(get_character_gender("НеизвестныйНПС"))
 
         mock_engine = _MockSileroEngine()
@@ -347,10 +356,19 @@ class TestArknightsSileroTTS(unittest.TestCase):
             female_speaker="baya",
         )
 
-        # Проверка переопределения male_speaker / female_speaker на уровне state и запроса.
+        # Проверка переопределения male_speaker / female_speaker, W:, диакритики и ролей NPC.
         wav_female, spk_f = state.synthesize_cached_with_meta("Амия: Начинаем штурм.")
         self.assertEqual(spk_f, "baya")
         self.assertTrue(wav_female.startswith(b"RIFF"))
+
+        _, spk_w = state.synthesize_cached_with_meta("W: Сюрприз!")
+        self.assertEqual(spk_w, "baya")
+
+        _, spk_mlynar = state.synthesize_cached_with_meta("Młynar: Идём дальше.")
+        self.assertEqual(spk_mlynar, "aidar")
+
+        _, spk_npc = state.synthesize_cached_with_meta("Солдат Урсуса: Стой!")
+        self.assertEqual(spk_npc, "aidar")
 
         wav_male, spk_m = state.synthesize_cached_with_meta(
             "Млынар: Порядок превыше всего.",
@@ -434,6 +452,60 @@ class TestArknightsSileroTTS(unittest.TestCase):
             with urllib.request.urlopen(req3) as resp3:
                 self.assertEqual(resp3.status, 200)
                 self.assertEqual(resp3.headers.get("X-OCR-Speaker"), "baya")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_http_server_security_origin_token_and_limits(self) -> None:
+        mock_engine = _MockSileroEngine()
+        silero = SileroOnnxTTS(speaker="eugene", engine=mock_engine)
+        proc = ArknightsTextProcessor(self.dict_dir)
+        state = TTSServiceState(
+            tts=silero,
+            processor=proc,
+            cache_size=4,
+            api_token="secret123",
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Без токена -> 401.
+            with self.assertRaises(urllib.error.HTTPError) as ctx401:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/health")
+            self.assertEqual(ctx401.exception.code, 401)
+
+            # С посторонним Origin -> 403.
+            bad_origin = urllib.request.Request(
+                f"http://127.0.0.1:{port}/health",
+                headers={"X-API-Token": "secret123", "Origin": "https://evil.example"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx403:
+                urllib.request.urlopen(bad_origin)
+            self.assertEqual(ctx403.exception.code, 403)
+
+            # Длинный текст > 4000 символов -> 413.
+            too_long = urllib.request.Request(
+                f"http://127.0.0.1:{port}/tts",
+                data=json.dumps({"text": "а" * 4500}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-API-Token": "secret123"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx413:
+                urllib.request.urlopen(too_long)
+            self.assertEqual(ctx413.exception.code, 413)
+
+            # Корректный запрос с токеном -> 200.
+            ok_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/tts",
+                data=json.dumps({"text": "Проверка доступа."}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-API-Token": "secret123"},
+                method="POST",
+            )
+            with urllib.request.urlopen(ok_req) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(resp.read().startswith(b"RIFF"))
         finally:
             server.shutdown()
             server.server_close()

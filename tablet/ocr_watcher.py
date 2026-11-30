@@ -28,7 +28,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from arknights_dict.character_genders import all_known_character_names  # noqa: E402
+from arknights_dict.character_genders import all_known_character_names, get_character_gender  # noqa: E402
 from arknights_dict.text_processor import clean_ocr_text  # noqa: E402
 from tablet.ppocr_onnx import OCRLine, PPOCRv5Onnx  # noqa: E402
 
@@ -60,6 +60,20 @@ UI_NOISE_TOKENS = frozenset(
         "PREV",
         "BACK",
         "OK",
+        "АВТО",
+        "ПРОПУСК",
+        "ПРОПУСТИТЬ",
+        "ЖУРНАЛ",
+        "ЛОГ",
+        "МЕНЮ",
+        "СКРЫТЬ",
+        "ПАУЗА",
+        "ПОДПИСАТЬСЯ",
+        "ПОДЕЛИТЬСЯ",
+        "СОХРАНИТЬ",
+        "НРАВИТСЯ",
+        "КАЧЕСТВО",
+        "СУБТИТРЫ",
     }
 )
 YOUTUBE_TIME_RE = re.compile(
@@ -197,7 +211,7 @@ def filter_ui_lines(lines: list[OCRLine], min_confidence: float = 0.60) -> list[
         if YOUTUBE_TIME_RE.match(cleaned):
             continue
         alnum_count = sum(ch.isalnum() for ch in cleaned)
-        if alnum_count < 2:
+        if alnum_count < 2 and cleaned != "W":
             continue
         tokens = [tok.strip("[]()|•►▶:.,!?-–— ").upper() for tok in cleaned.split()]
         tokens = [tok for tok in tokens if tok]
@@ -215,12 +229,18 @@ def assemble_dialogue(lines: list[OCRLine], known_speakers: set[str] | None = No
     if not texts:
         return ""
 
-    if len(texts) >= 2 and known_speakers:
-        first_candidate = texts[0].strip(" :;-–—")
-        if 1 <= len(first_candidate.split()) <= 2 and first_candidate.lower() in known_speakers:
-            rest = " ".join(texts[1:]).strip()
-            if rest:
-                return f"{first_candidate}: {rest}"
+    if len(texts) >= 2:
+        known = known_speakers or set()
+        for idx in range(len(texts) - 1):
+            candidate = texts[idx].strip(" :;-–—")
+            if not candidate or len(candidate.split()) > 2:
+                continue
+            is_known = candidate.lower() in known or get_character_gender(candidate) is not None
+            if is_known:
+                body_parts = texts[:idx] + texts[idx + 1 :]
+                rest = " ".join(body_parts).strip()
+                if rest:
+                    return f"{candidate}: {rest}"
     return " ".join(texts)
 
 

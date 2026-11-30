@@ -2,6 +2,8 @@ package com.dsvlt.ttsocroverlay
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
@@ -9,7 +11,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.View
 import android.view.ViewGroup
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.LinearLayout
@@ -20,8 +24,6 @@ import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
-import android.widget.AdapterView
-import android.view.View
 import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
@@ -35,6 +37,10 @@ class MainActivity : Activity() {
     private lateinit var prefs: Prefs
     private lateinit var statusText: TextView
     private lateinit var speedLabel: TextView
+    private lateinit var crashTitle: TextView
+    private lateinit var crashText: TextView
+    private lateinit var btnCopyCrash: Button
+    private lateinit var btnClearCrash: Button
 
     private val maleSpeakers = arrayOf("eugene", "aidar")
     private val maleLabels = arrayOf("eugene — Евгений (спокойный)", "aidar — Айдар (глубокий)")
@@ -53,6 +59,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.install(applicationContext)
         prefs = Prefs(this)
 
         val dp = resources.displayMetrics.density
@@ -200,13 +207,43 @@ class MainActivity : Activity() {
         val btnHideOverlay = Button(this).apply {
             text = "Скрыть боковую кнопку"
             setOnClickListener {
-                val stopIntent = Intent(this@MainActivity, OverlayOcrService::class.java).apply {
-                    action = OverlayOcrService.ACTION_STOP
-                }
-                startService(stopIntent)
+                stopService(Intent(this@MainActivity, OverlayOcrService::class.java))
+                Toast.makeText(this@MainActivity, "Боковая кнопка скрыта.", Toast.LENGTH_SHORT).show()
             }
         }
         root.addView(btnHideOverlay)
+
+        // Блок диагностики последней ошибки
+        crashTitle = makeSectionLabel("Последняя зафиксированная ошибка:", dp)
+        root.addView(crashTitle)
+
+        crashText = TextView(this).apply {
+            textSize = 11f
+            setPadding(0, (4 * dp).roundToInt(), 0, (6 * dp).roundToInt())
+        }
+        root.addView(crashText)
+
+        btnCopyCrash = Button(this).apply {
+            text = "Скопировать лог ошибки"
+            setOnClickListener {
+                val txt = CrashLog.read(this@MainActivity)
+                if (txt.isNotEmpty()) {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("TTS_OCR Crash Log", txt))
+                    Toast.makeText(this@MainActivity, "Лог ошибки скопирован.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        root.addView(btnCopyCrash)
+
+        btnClearCrash = Button(this).apply {
+            text = "Очистить лог ошибки"
+            setOnClickListener {
+                CrashLog.clear(this@MainActivity)
+                refreshCrashLog()
+            }
+        }
+        root.addView(btnClearCrash)
 
         val scroll = ScrollView(this).apply { addView(root) }
         setContentView(scroll)
@@ -221,6 +258,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshStatus()
+        refreshCrashLog()
     }
 
     private fun makeSectionLabel(text: String, dp: Float): TextView {
@@ -244,6 +282,18 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun refreshCrashLog() {
+        val log = CrashLog.read(this).trim()
+        val vis = if (log.isNotEmpty()) View.VISIBLE else View.GONE
+        crashTitle.visibility = vis
+        crashText.visibility = vis
+        btnCopyCrash.visibility = vis
+        btnClearCrash.visibility = vis
+        if (log.isNotEmpty()) {
+            crashText.text = if (log.length > 1500) log.substring(0, 1500) + "\n..." else log
+        }
+    }
+
     private fun refreshStatus() {
         val hasOverlay = Settings.canDrawOverlays(this)
         val hasTermuxInstalled = TermuxLauncher.isTermuxInstalled(this)
@@ -252,11 +302,14 @@ class MainActivity : Activity() {
         Thread {
             val serverUp = TermuxLauncher.isServerHealthy(prefs.serverUrl)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 val sb = StringBuilder()
                 sb.append("• Поверх других окон: ").append(if (hasOverlay) "ДА" else "НЕТ").append('\n')
                 sb.append("• Termux установлен: ").append(if (hasTermuxInstalled) "ДА" else "НЕТ").append('\n')
                 sb.append("• Право Termux RUN_COMMAND: ").append(if (hasRunCmd) "ДА" else "НЕТ").append('\n')
-                sb.append("• Сервер ${prefs.serverUrl}: ").append(if (serverUp) "РАБОТАЕТ" else "ВЫКЛЮЧЕН (запустится сам при нажатии кнопки)")
+                sb.append("• Сервер ${prefs.serverUrl}: ").append(
+                    if (serverUp) "РАБОТАЕТ" else "ВЫКЛЮЧЕН (запустится сам при нажатии кнопки)"
+                )
                 statusText.text = sb.toString()
             }
         }.start()
@@ -266,6 +319,7 @@ class MainActivity : Activity() {
         Thread {
             if (TermuxLauncher.isServerHealthy(prefs.serverUrl)) {
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     Toast.makeText(this, "Сервер уже работает.", Toast.LENGTH_SHORT).show()
                     refreshStatus()
                 }
@@ -273,13 +327,19 @@ class MainActivity : Activity() {
             }
             val res = TermuxLauncher.ensureServerReady(this, prefs, maxWaitMs = 30000L)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (res.isSuccess && res.getOrNull() == true) {
                     Toast.makeText(this, "Сервер в Termux запущен и готов!", Toast.LENGTH_SHORT).show()
                 } else {
-                    val err = res.exceptionOrNull()?.message ?: "Не удалось запустить Termux"
+                    val errObj = res.exceptionOrNull()
+                    if (errObj != null) {
+                        CrashLog.recordError(applicationContext, "triggerServerStart", errObj)
+                    }
+                    val err = errObj?.message ?: "Не удалось запустить Termux"
                     Toast.makeText(this, err, Toast.LENGTH_LONG).show()
                 }
                 refreshStatus()
+                refreshCrashLog()
             }
         }.start()
     }

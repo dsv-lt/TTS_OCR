@@ -41,4 +41,7 @@ python3 -c "import onnxruntime, numpy, PIL, num2words, silero_onnx; print('Пр�
 python3 -m unittest discover -s tests
 
 chmod +x tablet/start_termux.sh tablet/setup_termux.sh tablet/start_ocr.sh tablet/setup_ocr_termux.sh
+if command -v termux-fix-shebang >/dev/null 2>&1; then
+  termux-fix-shebang tablet/start_termux.sh || true
+fi
 echo "Готово! Запуск сервера: ./tablet/start_termux.sh eugene --auto-speaker --enable-ocr"

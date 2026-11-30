@@ -47,8 +47,8 @@
 - **ПК (Windows / Linux, без GPU):** подробная инструкция в [`PC_INTEL_AMD.md`](PC_INTEL_AMD.md).
 
 ```bash
-pip install -r requirements.txt
-pip install --no-deps "git+https://github.com/some1-in-here/silero-tts-onnx.git@v0.10.0"
+python3 -m pip install -r requirements.txt
+python3 -m pip install --no-deps "https://github.com/some1-in-here/silero-tts-onnx/archive/refs/tags/v0.10.0.tar.gz"
 silero-onnx models download v5_6_ru
 
 python3 tablet/tts_server.py --speaker eugene

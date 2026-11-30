@@ -16,17 +16,17 @@
 
 > **Важно:** не ставьте Termux из Google Play — обновления пакетов там отключены. Если ранее стоял Termux из Google Play или F-Droid, удалите его перед установкой APK с GitHub.
 >
-> После полной очистки данных Termux (`Settings → Apps → Termux → Clear data`) внутри окружения ещё **нет `git` и подключённых репозиториев**, поэтому начинать нужно с базового обновления и установки `git`.
+> После полной очистки данных Termux (`Settings → Apps → Termux → Clear data`) внутри окружения ещё **нет `git` и подключённых репозиториев**. При этом установка пакетов через `pkg` до полного обновления базовой системы может вызвать рассинхрон `libcurl.so` и `openssl`, поэтому начинать нужно с прямого `apt full-upgrade`.
 
 1. Если Termux устанавливается впервые — скачайте APK со страницы релизов `https://github.com/termux/termux-app/releases` (`termux-app_vX.XX.X+github-debug_arm64-v8a.apk` или `universal.apk`) и установите его.
 2. Откройте Termux и поочерёдно выполните подготовительные команды:
    ```bash
    termux-setup-storage
-   pkg update && pkg upgrade -y
+   apt update && apt full-upgrade -y -o Dpkg::Options::="--force-confold"
    pkg install -y git
    ```
    - На запрос доступа к памяти нажмите **Разрешить**.
-   - Если `pkg upgrade` спросит о замене конфигурационных файлов (`Y/I/N/O/D/Z`), нажимайте **`Enter`** (вариант по умолчанию `N`).
+   - Флаг `-o Dpkg::Options::="--force-confold"` автоматически оставляет конфиги по умолчанию без интерактивных вопросов.
 
 ---
 
@@ -41,9 +41,9 @@ bash tablet/setup_termux.sh
 ```
 
 Скрипт [`tablet/setup_termux.sh`](setup_termux.sh) последовательно сделает следующее:
-1. Установит `python`, `git`, `curl` и репозиторий `tur-repo`.
+1. Полностью обновит базовые пакеты (`apt update && apt full-upgrade`), затем установит `python`, `git`, `curl` и репозиторий `tur-repo`.
 2. Обновит индекс пакетов (`pkg update -y`) и поставит готовые бинарники ARM64: `python-onnxruntime` и `python-numpy`.
-3. Поставит `num2words` и движок `silero-tts-onnx` (`--no-deps`, без тяжелого PyTorch и Rust).
+3. Поставит `num2words` и движок `silero-tts-onnx` через `python3 -m pip install --no-deps` напрямую из `.tar.gz`-архива релиза (без тяжелого PyTorch, Rust и без зависимости от `git-remote-https`).
 4. Скачает русский пакет **`v5_6_ru`** (~163 МБ, с проверкой SHA-256).
 5. Проверит импорт всех модулей и прогонит модульные тесты (`unittest`).
 
@@ -51,7 +51,7 @@ bash tablet/setup_termux.sh
 <summary>Ручной вариант установки (если хочется выполнить команды по одной)</summary>
 
 ```bash
-pkg update && pkg upgrade -y
+apt update && apt full-upgrade -y -o Dpkg::Options::="--force-confold"
 pkg install -y python git curl tur-repo
 pkg update -y
 pkg install -y python-onnxruntime python-numpy
@@ -59,8 +59,8 @@ pkg install -y python-onnxruntime python-numpy
 git clone https://github.com/dsv-lt/TTS_OCR.git ~/TTS_OCR
 cd ~/TTS_OCR
 
-pip install num2words
-pip install --no-deps "git+https://github.com/some1-in-here/silero-tts-onnx.git@v0.10.0"
+python3 -m pip install num2words
+python3 -m pip install --no-deps "https://github.com/some1-in-here/silero-tts-onnx/archive/refs/tags/v0.10.0.tar.gz"
 silero-onnx models download v5_6_ru
 
 chmod +x tablet/start_termux.sh tablet/setup_termux.sh
@@ -270,7 +270,8 @@ python3 arknights_dict/review_unknown.py --ignore "Второстепенное"
 
 | Проблема | Причина и решение |
 | :--- | :--- |
-| `git: command not found` после очистки Termux | Выполните Шаг 1: `pkg update && pkg upgrade -y && pkg install -y git`. |
+| `SSL_set_quic_tls_early_data_enabled` / `Failed to run the 'curl' command` | Рассинхрон `libcurl.so` и старого `openssl` из APK (ломает `pkg`, `curl` и `git` по HTTPS). Исправьте в обход `pkg`: `apt update && apt full-upgrade -y -o Dpkg::Options::="--force-confold"`. |
+| `git: command not found` после очистки Termux | Выполните Шаг 1: `apt update && apt full-upgrade -y -o Dpkg::Options::="--force-confold" && pkg install -y git`. |
 | `E: Unable to locate package python-onnxruntime` | Нужен `tur-repo` и повторный `pkg update -y`: `pkg install -y tur-repo && pkg update -y && pkg install -y python-onnxruntime python-numpy`. |
 | `pip install onnxruntime` пытается собираться из исходников | Не ставьте `onnxruntime` через `pip` в Termux — ставьте бинарный пакет `pkg install -y python-onnxruntime python-numpy`, а `silero-tts-onnx` ставьте с `--no-deps`. |
 | `No model bundle found for 'v5_6_ru'` | Выполните `silero-onnx models download v5_6_ru` при включённом интернете. |

@@ -13,8 +13,8 @@ cd TTS_OCR
 
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-pip install --no-deps "git+https://github.com/some1-in-here/silero-tts-onnx.git@v0.10.0"
+python -m pip install -r requirements.txt
+python -m pip install --no-deps "https://github.com/some1-in-here/silero-tts-onnx/archive/refs/tags/v0.10.0.tar.gz"
 silero-onnx models download v5_6_ru
 ```
 
@@ -25,8 +25,8 @@ cd TTS_OCR
 
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-pip install --no-deps "git+https://github.com/some1-in-here/silero-tts-onnx.git@v0.10.0"
+python3 -m pip install -r requirements.txt
+python3 -m pip install --no-deps "https://github.com/some1-in-here/silero-tts-onnx/archive/refs/tags/v0.10.0.tar.gz"
 silero-onnx models download v5_6_ru
 ```
 

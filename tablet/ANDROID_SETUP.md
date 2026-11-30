@@ -239,8 +239,8 @@ python3 -m unittest discover -s tests
 - **Зелёный (`❚❚`)** — экран сканируется целиком (`PP-OCRv5 ONNX`), реплики читаются мужским или женским голосом в зависимости от персонажа.
 
 1. **Скачайте готовый APK:**
-   - В репозитории GitHub откройте вкладку **Actions** → последний успешный запуск **`Build Android APK`** → скачайте и распакуйте **`Arknights-TTS-OCR-debug-apk`** (`app-debug.apk`).
-   - Установите APK на устройство.
+   - Откройте страницу релизов проекта: **`https://github.com/dsv-lt/TTS_OCR/releases`**
+   - Скачайте файл **`Arknights-TTS-OCR-v1.0.1.apk`** из последнего релиза и установите его на устройство. *(Самые свежие промежуточные сборки также доступны в GitHub → вкладка **Actions** → последний успешный запуск `Build Android APK` → **Artifacts** → `Arknights-TTS-OCR-debug-apk`.)*
 
 2. **Однократная настройка разрешений:**
    - Убедитесь, что выполнен `bash tablet/setup_termux.sh` — скрипт уже включил `allow-external-apps = true` в `~/.termux/termux.properties` и скачал модели `PP-OCRv5`.
@@ -296,4 +296,5 @@ python3 arknights_dict/review_unknown.py --ignore "Второстепенное"
 | Вспышка `NoSuchMethodException: onLoadData` в TTS Server | Особенность сборки `0.9_202307261647`: нажмите **OK**, на работу плагина не влияет. |
 | `Permission denied` / ошибка `dex` при запуске `~/rish` на Android 14+ | Файлы `rish` и `rish_shizuku.dex` должны лежать внутри Termux (`~/`), а не в `/sdcard/`, и иметь права `chmod +x ~/rish`. Перед запуском убедитесь, что служба Shizuku запущена. |
 | `ocr_watcher.py` не видит текст или читает лишние надписи интерфейса | Сделайте калибровку на паузе видео (`python3 tablet/ocr_watcher.py --calibrate`), откройте `/sdcard/Download/ocr_debug_boxes.png` и скорректируйте `--min-confidence` (например, `0.70`) или `--crop`. |
+| Вылет боковой кнопки / не стартует сервер из APK | Откройте приложение **Arknights TTS OCR** и посмотрите блок **«Последняя зафиксированная ошибка»** (есть кнопка копирования стека), а в Termux проверьте лог фонового запуска: `cat ~/TTS_OCR/server.log`. Также проверьте, что в `~/.termux/termux.properties` есть `allow-external-apps = true`, а у **Termux** и **Arknights TTS OCR** выданы разрешения «Поверх других окон» и `RUN_COMMAND`. |
 | Конфликт подписи при установке Termux APK | Ставьте все APK Termux только с GitHub (`termux/termux-app`); при переходе с F-Droid/Google Play предварительно удалите старый Termux. |

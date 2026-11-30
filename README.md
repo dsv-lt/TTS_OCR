@@ -21,7 +21,7 @@
    - Встроенный в Silero v5.6 расстановщик ударений и омографов для обычных слов при полном приоритете явных `+`-ударений из словаря Arknights.
    - Плавная регулировка скорости речи через SSML `<prosody rate="...">` и паузы между предложениями.
 3. **Плавающая кнопка Android + автозапуск Termux (`android_app/` + `POST /ocr-tts`):**
-   - Компактное Android-приложение (Kotlin, собирается в GitHub Actions) рисует перетаскиваемую кнопку сбоку экрана: **1 нажатие — старт/пауза** без Shizuku, без TalkBack и без ручного открытия Termux перед каждым чтением (`RUN_COMMAND`).
+   - Компактное Android-приложение (готовый APK в [**Releases**](https://github.com/dsv-lt/TTS_OCR/releases), автосборка в GitHub Actions) рисует перетаскиваемую кнопку сбоку экрана: **1 нажатие — старт/пауза** без Shizuku, без TalkBack и без ручного открытия Termux перед каждым чтением (`RUN_COMMAND`).
    - В приложении выбираются **1 мужской и 1 женский голос** — сервер автоматически определяет пол персонажа по [`arknights_dict/character_genders.py`](arknights_dict/character_genders.py).
    - Полноэкранный OCR **PP-OCRv5 ONNX (`det` + `eslav_PP-OCRv5_mobile_rec`)** поверх `onnxruntime` + `Pillow` (без `OpenCV`) читает текст в любой части экрана и на любом фоне (тёмном, светлом и полупрозрачном).
 4. **Интеграция с Android System TTS (`tablet/tts_server_plugin.js`):**
@@ -34,7 +34,7 @@
 | Путь | Назначение |
 | :--- | :--- |
 | [`arknights_dict/`](arknights_dict/GLOSSARY_GUIDE.md) | Словарь ударений Arknights, [`character_genders.py`](arknights_dict/character_genders.py) (М/Ж), очистка OCR-омоглифов и [`review_unknown.py`](arknights_dict/review_unknown.py) |
-| [`android_app/`](android_app/app/src/main/java/com/dsvlt/ttsocroverlay/OverlayOcrService.kt) | Android-приложение с плавающей кнопкой (`MediaProjection` + автозапуск Termux `RUN_COMMAND` + выбор М/Ж голосов) |
+| [`android_app/`](android_app/app/src/main/java/com/dsvlt/ttsocroverlay/OverlayOcrService.kt) | Android-приложение с плавающей кнопкой (готовый APK в [Releases](https://github.com/dsv-lt/TTS_OCR/releases); `MediaProjection` + автозапуск Termux + М/Ж голоса) |
 | [`tablet/tts_server.py`](tablet/tts_server.py) | Локальный HTTP-сервер (`GET /health`, `GET/POST /tts`, `POST /ocr-tts`, `POST /ocr-reset`, `POST /reload-dict`) |
 | [`tablet/setup_termux.sh`](tablet/setup_termux.sh) | Однокомандный установщик и обновитель зависимостей + `v5_6_ru` в Termux |
 | [`tablet/start_termux.sh`](tablet/start_termux.sh) | Скрипт запуска в Termux с `termux-wake-lock` |

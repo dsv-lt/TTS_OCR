@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import shutil
 import sys
 import tempfile
 import threading
@@ -19,9 +20,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from arknights_dict.build_dict import build_stress_dictionary  # noqa: E402
+from arknights_dict.review_unknown import main as review_unknown_main  # noqa: E402
 from arknights_dict.text_processor import (  # noqa: E402
     ArknightsTextProcessor,
     clean_ocr_text,
+    repair_ocr_homoglyphs,
     transliterate_latin_word,
 )
 from tablet.silero_tts import SileroOnnxTTS  # noqa: E402
@@ -114,16 +117,79 @@ class TestArknightsSileroTTS(unittest.TestCase):
         cleaned = clean_ocr_text("► Мы при-\nбыли в го-\r\nрод! ■  |  Конец ")
         self.assertEqual(cleaned, "Мы прибыли в город! Конец")
 
-        self.assertEqual(transliterate_latin_word("Dossoles"), "Доссолес")
-        self.assertEqual(transliterate_latin_word("Babel"), "Бабел")
+        self.assertEqual(repair_ocr_homoglyphs("Cарказ и Рoдoс"), "Сарказ и Родос")
+        # Чисто латинские слова и коды с цифрами не должны искажаться починкой омоглифов.
+        self.assertEqual(repair_ocr_homoglyphs("Rhodes Mon3tr"), "Rhodes Mon3tr")
+
+        self.assertEqual(transliterate_latin_word("Northel"), "Нортел")
         self.assertEqual(transliterate_latin_word("Shadow"), "Шадоу")
 
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "unknown.txt"
             proc = ArknightsTextProcessor(self.dict_dir, unknown_words_log=log_path)
-            out = proc.process("► Мы при-\nбыли в Dossoles и Babel с Kal'tsit и Dossoles! |")
-            self.assertEqual(out, "Мы прибыли в Доссолес и Бабел с Кальц+ит и Доссолес!")
-            self.assertEqual(log_path.read_text(encoding="utf-8").splitlines(), ["Dossoles", "Babel"])
+            out = proc.process("► Мы при-\nбыли в Northel и Shadow с Kal’tsit и Northel! |")
+            self.assertEqual(out, "Мы прибыли в Нортел и Шадоу с Кальц+ит и Нортел!")
+            self.assertEqual(log_path.read_text(encoding="utf-8").splitlines(), ["Northel", "Shadow"])
+
+        ocr_variants = proc.process("Cарказ, Ch’en и Рoдoс Айленд; Młynar, Mon3tr и Мон3тра.")
+        self.assertIn("Сарк+аз", ocr_variants)
+        self.assertIn("Ч+энь", ocr_variants)
+        self.assertIn("Р+одос +Айлэнд", ocr_variants)
+        self.assertIn("Млын+ар", ocr_variants)
+        self.assertIn("М+онстр", ocr_variants)
+        self.assertIn("М+онстра", ocr_variants)
+
+        adjectives = proc.process("Урсусский отряд, Викторианского и Сиракузская и Казимежские.")
+        self.assertIn("+Урсусский", adjectives)
+        self.assertIn("Виктори+анского", adjectives)
+        self.assertIn("Сирак+узская", adjectives)
+        self.assertIn("Каз+имежские", adjectives)
+
+    def test_review_unknown_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            dict_copy = tmp_dir / "dict"
+            dict_copy.mkdir()
+            shutil.copy2(self.dict_dir / "base_terms.json", dict_copy / "base_terms.json")
+            shutil.copy2(self.dict_dir / "replacements.json", dict_copy / "replacements.json")
+
+            unknown_log = tmp_dir / "unknown_words.txt"
+            unknown_log.write_text("Талантий\nZaro\nЛишнее\n", encoding="utf-8")
+
+            # Некорректный '+' перед согласной должен завершаться ошибкой.
+            bad_rc = review_unknown_main(
+                [
+                    "--dict-dir",
+                    str(dict_copy),
+                    "--unknown-log",
+                    str(unknown_log),
+                    "--add-term",
+                    "талан+тий",
+                ]
+            )
+            self.assertEqual(bad_rc, 1)
+
+            ok_rc = review_unknown_main(
+                [
+                    "--dict-dir",
+                    str(dict_copy),
+                    "--unknown-log",
+                    str(unknown_log),
+                    "--add-term",
+                    "тал+антий",
+                    "--add-repl",
+                    "Zaro=З+аро",
+                    "--ignore",
+                    "Лишнее",
+                ]
+            )
+            self.assertEqual(ok_rc, 0)
+
+            rebuilt = json.loads((dict_copy / "arknights_stress_dict.json").read_text(encoding="utf-8"))
+            self.assertEqual(rebuilt["талантия"], "тал+антия")
+            repls = json.loads((dict_copy / "replacements.json").read_text(encoding="utf-8"))
+            self.assertEqual(repls["Zaro"], "З+аро")
+            self.assertEqual(unknown_log.read_text(encoding="utf-8").strip(), "")
 
     def test_unknown_capitalized_logging_deduplicated(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -220,6 +286,37 @@ class TestArknightsSileroTTS(unittest.TestCase):
             self.assertEqual(reload_res["status"], "reloaded")
             health = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/health").read().decode("utf-8"))
             self.assertEqual(health["cache_items"], 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_http_server_default_speed_multiplier(self) -> None:
+        mock_engine = _MockSileroEngine()
+        silero = SileroOnnxTTS(speaker="eugene", engine=mock_engine)
+        proc = ArknightsTextProcessor(self.dict_dir)
+        state = TTSServiceState(
+            tts=silero,
+            processor=proc,
+            cache_size=4,
+            default_speed=1.2,
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            health = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/health").read().decode("utf-8"))
+            self.assertEqual(health["default_speed"], 1.2)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/tts",
+                data=json.dumps({"text": "Проверка скорости.", "speed": 1.0}).encode("utf-8"),
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+            _ = urllib.request.urlopen(req).read()
+            self.assertEqual(
+                mock_engine.calls[0],
+                ('<speak><prosody rate="120%">Проверка скорости.</prosody></speak>', "eugene", True),
+            )
         finally:
             server.shutdown()
             server.server_close()

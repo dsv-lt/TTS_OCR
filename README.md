@@ -9,11 +9,12 @@
 Лёгкий полностью офлайн синтезатор речи для чтения русского текста по **Arknights** и распознанного с экрана OCR-текста на Android (через Termux + системный TTS-мост) и на ПК (Intel / AMD CPU) поверх **Silero TTS v5.6 ONNX** (`48 кГц`, без PyTorch).
 
 ### Что решает проект
-1. **Словарь произношения Arknights (`arknights_dict/`):**
-   - `replacements.json` — транскрипция латиницы, имён, фракций и аббревиатур (`Rhodes Island` → `Р+одос +Айлэнд`, `Dr. Kal'tsit` → `Д+октор Кальц+ит`, `L.G.D.` → `Эл Джи Ди`, `W` → `Ви`).
-   - `regex_rules.json` — регулярные правила для сложных падежных основ (`Ориджиниума`, `Родос Айленде`, `Чернобогу`).
-   - `arknights_stress_dict.json` — развёрнутый словарь ударений (`1558` словоформ), собираемый из `base_terms.json` через `build_dict.py`.
-   - Автоматический сбор незнакомых имён собственных с заглавной буквы в `unknown_words.txt` и горячая перезагрузка словаря по `POST /reload-dict`.
+1. **Словарь произношения Arknights и очистка OCR (`arknights_dict/`):**
+   - `clean_ocr_text` + `repair_ocr_homoglyphs` — склейка переносов строк, удаление UI-глифов, нормализация типографских апострофов (`Kal’tsit`) и починка латино-кириллических омоглифов (`Cарказ` → `Сарказ`).
+   - `replacements.json` — транскрипция латиницы, имён, диакритики, цифровых кодов, фракций и аббревиатур (`Rhodes Island` → `Р+одос +Айлэнд`, `Dr. Kal'tsit` → `Д+октор Кальц+ит`, `Młynar`, `Mon3tr`, `L.G.D.`, `W` → `Ви`).
+   - `regex_rules.json` — регулярные правила для сложных падежных основ и производных прилагательных (*Урсусский*, *Викторианский*, *Сиракузский*, *Казимежский*).
+   - `arknights_stress_dict.json` — развёрнутый словарь ударений (`1611` словоформ), собираемый из `base_terms.json` через `build_dict.py`.
+   - Автоматический сбор незнакомых имён собственных с заглавной буквы и неизвестной латиницы в `unknown_words.txt`, быстрый разбор через [`arknights_dict/review_unknown.py`](arknights_dict/review_unknown.py) и горячая перезагрузка словаря по `POST /reload-dict`.
 2. **Локальный HTTP TTS-сервер (`tablet/tts_server.py` + `tablet/silero_tts.py`):**
    - Работает исключительно на `onnxruntime` + `numpy` + `num2words` через `silero-onnx-tts` (`v5_6_ru`), **без PyTorch, без GPU и без сборки Rust**.
    - 5 студийных русских голосов (`48 кГц`): `eugene`, `aidar`, `xenia`, `baya`, `kseniya`.
@@ -28,7 +29,7 @@
 
 | Путь | Назначение |
 | :--- | :--- |
-| [`arknights_dict/`](arknights_dict/GLOSSARY_GUIDE.md) | Словарь ударений Arknights, очистка OCR, транслитерация латиницы, [`character_voices.json`](arknights_dict/character_voices.json) и `ArknightsTextProcessor` |
+| [`arknights_dict/`](arknights_dict/GLOSSARY_GUIDE.md) | Словарь ударений Arknights, очистка OCR-омоглифов, [`review_unknown.py`](arknights_dict/review_unknown.py), [`character_voices.json`](arknights_dict/character_voices.json) и `ArknightsTextProcessor` |
 | [`tablet/silero_tts.py`](tablet/silero_tts.py) | Обёртка над `silero-onnx-tts` (`v5_6_ru`, `48 кГц`, разбивка на фразы, SSML-скорость) |
 | [`tablet/tts_server.py`](tablet/tts_server.py) | Локальный HTTP-сервер (`GET /`, `/health`, `GET/POST /tts`, `POST /reload-dict`, LRU-кэш, `--auto-speaker`) |
 | [`tablet/setup_termux.sh`](tablet/setup_termux.sh) | Однокомандный установщик и обновитель зависимостей + `v5_6_ru` в Termux |
@@ -56,7 +57,11 @@ python3 tablet/tts_server.py --speaker eugene
 ## Пополнение словаря и тесты
 
 ```bash
-# Пересобрать словарь падежей после правок в arknights_dict/base_terms.json
+# Разобрать unknown_words.txt и применить изменения без перезапуска сервера
+python3 arknights_dict/review_unknown.py
+python3 arknights_dict/review_unknown.py --add-term "тер+езия" --reload
+
+# Пересобрать словарь падежей вручную после правок в arknights_dict/base_terms.json
 python3 arknights_dict/build_dict.py
 
 # Обновить словарь работающего сервера без перезапуска

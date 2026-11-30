@@ -45,12 +45,14 @@ class TTSServiceState:
         cache_size: int = 128,
         auto_speaker: bool = False,
         character_voices_path: Path | None = None,
+        default_speed: float = 1.0,
     ) -> None:
         self.tts = tts
         self.processor = processor
         self.cache_size = max(0, int(cache_size))
         self.auto_speaker = auto_speaker
         self.character_voices_path = character_voices_path
+        self.default_speed = round(max(0.4, min(2.5, float(default_speed))), 2)
         self.character_voices: dict[str, str] = load_character_voices(character_voices_path)
         self._cache: OrderedDict[tuple[str, float, str], bytes] = OrderedDict()
         self.lock = threading.Lock()
@@ -81,20 +83,20 @@ class TTSServiceState:
             return body, mapped
         return text, explicit_speaker
 
-    def synthesize_cached(self, text: str, speed: float, speaker: str | None) -> bytes:
+    def synthesize_cached(self, text: str, speed: float = 1.0, speaker: str | None = None) -> bytes:
         """Готовит текст, проверяет LRU-кэш и при промахе синтезирует WAV."""
-        safe_speed = round(max(0.4, min(2.5, speed)), 2)
+        effective_speed = round(max(0.4, min(2.5, float(speed) * self.default_speed)), 2)
         with self.lock:
             clean_text, routed_speaker = self.resolve_dialogue_speaker(text, speaker)
             active_speaker = self.tts.resolve_speaker(routed_speaker)
             prepared = self.processor.process(clean_text, allowed_chars=self.tts.allowed_chars)
-            cache_key = (prepared, safe_speed, active_speaker)
+            cache_key = (prepared, effective_speed, active_speaker)
 
             if self.cache_size > 0 and cache_key in self._cache:
                 self._cache.move_to_end(cache_key)
                 return self._cache[cache_key]
 
-            wav_bytes = self.tts.synthesize_wav_bytes(prepared, speed=safe_speed, speaker=active_speaker)
+            wav_bytes = self.tts.synthesize_wav_bytes(prepared, speed=effective_speed, speaker=active_speaker)
             if self.cache_size > 0:
                 self._cache[cache_key] = wav_bytes
                 while len(self._cache) > self.cache_size:
@@ -127,6 +129,8 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
                 "sample_rate": state.tts.sample_rate,
                 "speaker": state.tts.default_speaker,
                 "speakers": state.tts.speakers,
+                "default_speed": state.default_speed,
+                "sentence_pause": state.tts.sentence_pause_sec,
                 "auto_speaker": state.auto_speaker,
                 "character_voices": len(state.character_voices),
                 "dict_entries": len(state.processor.stress_dict),
@@ -239,6 +243,18 @@ def main() -> int:
         action="store_true",
         help="Автоматически переключать голос по префиксу 'Имя: текст'",
     )
+    parser.add_argument(
+        "--default-speed",
+        type=float,
+        default=1.0,
+        help="Базовый множитель скорости речи (по умолчанию 1.0)",
+    )
+    parser.add_argument(
+        "--sentence-pause",
+        type=float,
+        default=0.15,
+        help="Пауза между предложениями в секундах (по умолчанию 0.15)",
+    )
     parser.add_argument("--cache-size", type=int, default=128, help="Размер LRU-кэша фраз (0 — отключить)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=5000)
@@ -255,6 +271,7 @@ def main() -> int:
         version=args.silero_version,
         speaker=args.speaker,
         lower_memory=args.lower_memory,
+        sentence_pause_sec=max(0.0, args.sentence_pause),
     )
     processor = ArknightsTextProcessor(
         dict_dir=args.dict_dir,
@@ -266,6 +283,7 @@ def main() -> int:
         cache_size=args.cache_size,
         auto_speaker=args.auto_speaker,
         character_voices_path=args.character_voices,
+        default_speed=args.default_speed,
     )
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))

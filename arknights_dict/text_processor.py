@@ -12,7 +12,36 @@ PLAIN_CYR_WORD_RE = re.compile(r"(?<![А-Яа-яЁё+])[А-Яа-яЁё]+(?![А-�
 LATIN_WORD_RE = re.compile(r"\b[A-Za-z]{2,}\b")
 OCR_HYPHEN_WRAP_RE = re.compile(r"([А-Яа-яЁёA-Za-z])-\s*[\r\n]+\s*([А-Яа-яЁёA-Za-z])")
 OCR_GLYPH_RE = re.compile(r"[|¦▪■□►▶◀◄•●○★☆◆◇▼▲\u200b\ufeff]+")
+MIXED_SCRIPT_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё]+")
+_HAS_CYR_RE = re.compile(r"[А-Яа-яЁё]")
+_HAS_LAT_RE = re.compile(r"[A-Za-z]")
+APOSTROPHE_VARIANTS_RE = re.compile(r"[’‘ʼ`]")
 SENTENCE_END_PUNCT = {".", "!", "?", "…"}
+
+_OCR_LATIN_TO_CYR = str.maketrans(
+    {
+        "A": "А",
+        "a": "а",
+        "B": "В",
+        "C": "С",
+        "c": "с",
+        "E": "Е",
+        "e": "е",
+        "H": "Н",
+        "K": "К",
+        "k": "к",
+        "M": "М",
+        "m": "м",
+        "O": "О",
+        "o": "о",
+        "P": "Р",
+        "p": "р",
+        "T": "Т",
+        "X": "Х",
+        "x": "х",
+        "y": "у",
+    }
+)
 
 _LATIN_MULTI_RULES: list[tuple[str, str]] = [
     ("shch", "щ"),
@@ -77,11 +106,24 @@ _LATIN_SINGLE_MAP: dict[str, str] = {
 }
 
 
+def repair_ocr_homoglyphs(text: str) -> str:
+    """Исправляет латинские омоглифы на кириллицу внутри смешанных кирилло-латинских токенов."""
+    def _replace_mixed(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if _HAS_CYR_RE.search(token) and _HAS_LAT_RE.search(token):
+            return token.translate(_OCR_LATIN_TO_CYR)
+        return token
+
+    return MIXED_SCRIPT_TOKEN_RE.sub(_replace_mixed, text)
+
+
 def clean_ocr_text(text: str) -> str:
-    """Убирает артефакты OCR-распознавания экрана: переносы со знаком '-', спецсимволы UI и лишние пробелы."""
+    """Убирает артефакты OCR-распознавания экрана: переносы со знаком '-', апострофы, омоглифы, спецсимволы UI и пробелы."""
     cleaned = OCR_HYPHEN_WRAP_RE.sub(r"\1\2", text)
     cleaned = cleaned.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     cleaned = OCR_GLYPH_RE.sub(" ", cleaned)
+    cleaned = APOSTROPHE_VARIANTS_RE.sub("'", cleaned)
+    cleaned = repair_ocr_homoglyphs(cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 

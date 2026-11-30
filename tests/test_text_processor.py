@@ -94,20 +94,23 @@ class TestArknightsSileroTTS(unittest.TestCase):
 
     def test_layer1_and_layer2_replacements(self) -> None:
         proc = ArknightsTextProcessor(self.dict_dir)
-        text = "Dr. Kal'tsit и Amiya покинули Rhodes Island ради L.G.D. и W."
+        text = "Dr. Kal'tsit, Amiya и Nearl из Penguin Logistics покинули Rhodes Island ради L.G.D. и W."
         out = proc.process(text)
         self.assertIn("Д+октор", out)
         self.assertIn("Кальц+ит", out)
-        self.assertIn("Ам+ия", out)
+        self.assertIn("+Амия", out)
+        self.assertIn("Н+ирл", out)
+        self.assertIn("Пингв+ин Лог+истикс", out)
         self.assertIn("Р+одос +Айлэнд", out)
         self.assertIn("Эл Джи Ди", out)
         self.assertIn("Ви", out)
 
-        inflected = proc.process("Опасность Ориджиниума и Орипатии для Сарказов, Амии и Казделя.")
+        inflected = proc.process("Опасность Ориджиниума и Орипатии для Сарказов, Амии, Нирла и Казделя.")
         self.assertIn("Оридж+иниума", inflected)
         self.assertIn("Орип+атии", inflected)
         self.assertIn("Сарк+азов", inflected)
-        self.assertIn("Ам+ии", inflected)
+        self.assertIn("+Амии", inflected)
+        self.assertIn("Н+ирла", inflected)
         self.assertIn("Казд+еля", inflected)
 
         ru_rhodes = proc.process("Мы прибыли на Родос Айленд вчера.")
@@ -131,11 +134,12 @@ class TestArknightsSileroTTS(unittest.TestCase):
             self.assertEqual(out, "Мы прибыли в Нортел и Шадоу с Кальц+ит и Нортел!")
             self.assertEqual(log_path.read_text(encoding="utf-8").splitlines(), ["Northel", "Shadow"])
 
-        ocr_variants = proc.process("Cарказ, Ch’en и Рoдoс Айленд; Młynar, Mon3tr и Мон3тра.")
+        ocr_variants = proc.process("Cарказ, Ch’en и Рoдoс Айленд; Młynar, Höderer, Mon3tr и Мон3тра.")
         self.assertIn("Сарк+аз", ocr_variants)
         self.assertIn("Ч+энь", ocr_variants)
         self.assertIn("Р+одос +Айлэнд", ocr_variants)
-        self.assertIn("Млын+ар", ocr_variants)
+        self.assertIn("Мл+ынар", ocr_variants)
+        self.assertIn("Х+ёдерер", ocr_variants)
         self.assertIn("М+онстр", ocr_variants)
         self.assertIn("М+онстра", ocr_variants)
 

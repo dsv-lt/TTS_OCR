@@ -13,15 +13,16 @@
    - `clean_ocr_text` + `repair_ocr_homoglyphs` — склейка переносов строк, удаление UI-глифов, нормализация типографских апострофов (`Kal’tsit`) и починка латино-кириллических омоглифов (`Cарказ` → `Сарказ`).
    - `replacements.json` — транскрипция латиницы, имён, диакритики, цифровых кодов, фракций и аббревиатур (`Rhodes Island` → `Р+одос +Айлэнд`, `Dr. Kal'tsit` → `Д+октор Кальц+ит`, `Młynar`, `Mon3tr`, `L.G.D.`, `W` → `Ви`).
    - `regex_rules.json` — регулярные правила для сложных падежных основ и производных прилагательных (*Урсусский*, *Викторианский*, *Сиракузский*, *Казимежский*).
-   - `arknights_stress_dict.json` — развёрнутый словарь ударений (`1611` словоформ), собираемый из `base_terms.json` через `build_dict.py`.
+   - `arknights_stress_dict.json` — развёрнутый словарь ударений (`1667` словоформ), собираемый из `base_terms.json` через `build_dict.py`.
    - Автоматический сбор незнакомых имён собственных с заглавной буквы и неизвестной латиницы в `unknown_words.txt`, быстрый разбор через [`arknights_dict/review_unknown.py`](arknights_dict/review_unknown.py) и горячая перезагрузка словаря по `POST /reload-dict`.
 2. **Локальный HTTP TTS-сервер (`tablet/tts_server.py` + `tablet/silero_tts.py`):**
    - Работает исключительно на `onnxruntime` + `numpy` + `num2words` через `silero-onnx-tts` (`v5_6_ru`), **без PyTorch, без GPU и без сборки Rust**.
    - 5 студийных русских голосов (`48 кГц`): `eugene`, `aidar`, `xenia`, `baya`, `kseniya`.
    - Встроенный в Silero v5.6 расстановщик ударений и омографов для обычных слов при полном приоритете явных `+`-ударений из словаря Arknights.
    - Плавная регулировка скорости речи через SSML `<prosody rate="...">` и паузы между предложениями.
-3. **Автономная озвучка с экрана Android без TalkBack (`tablet/ocr_watcher.py`):**
-   - Фоновый захват экрана через **Shizuku (`rish`)**, отсечение тёмного фона видео, распознавание кириллицы через **Tesseract (`rus+eng`)**, дедупликация цельных реплик и прямое воспроизведение через `play-audio` / `mpv` (с режимами `queue` и `interrupt`, а также калибровкой `--calibrate`).
+3. **Автономная озвучка с экрана Android без TalkBack (`tablet/ocr_watcher.py` + `tablet/ppocr_onnx.py`):**
+   - Фоновый захват всего экрана через **Shizuku (`rish`)**, нейросетевой поиск и чтение кириллицы/латиницы **PP-OCRv5 ONNX (`det` + `eslav_PP-OCRv5_mobile_rec`)** поверх `onnxruntime` + `Pillow` (без `OpenCV`, работает на любом фоне — тёмном, светлом и полупрозрачном — и в любой точке экрана).
+   - Отсечение кнопок интерфейса (`AUTO`, `SKIP`, таймкоды YouTube), дедупликация цельных реплик и прямое воспроизведение через `play-audio` / `mpv`.
 4. **Интеграция с Android System TTS (`tablet/tts_server_plugin.js`):**
    - Плагин для **TTS Server 0.9** (Rhino JS + `EditorJS`), позволяющий при желании подключить локальный Silero как системный синтезатор Android (браузеры, читалки).
 
@@ -37,8 +38,9 @@
 | [`tablet/setup_termux.sh`](tablet/setup_termux.sh) | Однокомандный установщик и обновитель зависимостей + `v5_6_ru` в Termux |
 | [`tablet/start_termux.sh`](tablet/start_termux.sh) | Скрипт запуска в Termux с `termux-wake-lock` |
 | [`tablet/tts_server_plugin.js`](tablet/tts_server_plugin.js) | Плагин для Android **TTS Server 0.9** |
-| [`tablet/ocr_watcher.py`](tablet/ocr_watcher.py) | Автономный экранный OCR-наблюдатель (`Shizuku rish` + `Tesseract` + `play-audio` / `mpv`) без TalkBack |
-| [`tablet/setup_ocr_termux.sh`](tablet/setup_ocr_termux.sh) | Установщик `tesseract`, `rus/eng.traineddata`, `python-pillow` и `play-audio` в Termux |
+| [`tablet/ocr_watcher.py`](tablet/ocr_watcher.py) | Автономный полноэкранный OCR-наблюдатель (`Shizuku rish` + `PP-OCRv5 ONNX` / `Tesseract` + `play-audio`) без TalkBack |
+| [`tablet/ppocr_onnx.py`](tablet/ppocr_onnx.py) | Чистый ONNX-инференс `PP-OCRv5_mobile_det` + `eslav_PP-OCRv5_mobile_rec` (без OpenCV) |
+| [`tablet/setup_ocr_termux.sh`](tablet/setup_ocr_termux.sh) | Установщик `python-pillow`, `play-audio` и моделей `PP-OCRv5 ONNX` (~12.5 МБ) в Termux |
 | [`tablet/start_ocr.sh`](tablet/start_ocr.sh) | Скрипт запуска фоновой OCR-озвучки в Termux |
 | [`tablet/ANDROID_SETUP.md`](tablet/ANDROID_SETUP.md) | Пошаговая инструкция установки и настройки на Android (Termux) |
 | [`PC_INTEL_AMD.md`](PC_INTEL_AMD.md) | Инструкция запуска на ПК с Intel / AMD (Windows / Linux, CPU) |

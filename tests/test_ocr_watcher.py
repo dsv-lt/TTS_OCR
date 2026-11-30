@@ -22,12 +22,22 @@ from arknights_dict.text_processor import ArknightsTextProcessor  # noqa: E402
 from tablet.ocr_watcher import (  # noqa: E402
     OCRWatcher,
     TTSAudioWorker,
+    assemble_dialogue,
     compute_change_score,
     crop_image,
+    filter_ui_lines,
     is_duplicate_text,
+    load_known_speakers,
     main as ocr_watcher_main,
     parse_crop_box,
     preprocess_for_ocr,
+)
+from tablet.ppocr_onnx import (  # noqa: E402
+    OCRLine,
+    PPOCRv5Onnx,
+    ctc_greedy_decode,
+    extract_boxes_from_prob_map,
+    load_character_dict,
 )
 from tablet.silero_tts import SileroOnnxTTS  # noqa: E402
 from tablet.tts_server import TTSServiceState, make_handler  # noqa: E402
@@ -125,6 +135,7 @@ class TestOCRWatcher(unittest.TestCase):
         watcher = OCRWatcher(
             crop_box=parse_crop_box("0.0,0.65,1.0,1.0"),
             speaker_box=parse_crop_box("0.0,0.50,0.5,0.65"),
+            engine="tesseract",
             pixel_diff_threshold=0.008,
             ocr_fn=fake_ocr,
         )
@@ -162,6 +173,8 @@ class TestOCRWatcher(unittest.TestCase):
                 rc = ocr_watcher_main(
                     [
                         "--calibrate",
+                        "--engine",
+                        "tesseract",
                         "--image-file",
                         str(src),
                         "--save-dir",
@@ -171,6 +184,109 @@ class TestOCRWatcher(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((tmp_dir / "ocr_crop_raw.png").is_file())
             self.assertTrue((tmp_dir / "ocr_crop_preprocessed.png").is_file())
+
+    def test_ppocr_dict_boxes_ctc_and_fullscreen_watcher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            yml = Path(tmp) / "rec.yml"
+            yml.write_text(
+                "PostProcess:\n"
+                "  name: CTCLabelDecode\n"
+                "  character_dict:\n"
+                "  - ''''\n"
+                "  - А\n"
+                "  - Б\n"
+                "  - В\n",
+                encoding="utf-8",
+            )
+            chars = load_character_dict(yml, num_classes=6)
+            self.assertEqual(chars, ["", "'", "А", "Б", "В", " "])
+
+        # Тест CTC greedy decode с повторяющимися символами и blank (0).
+        probs = np.full((1, 5, 6), 0.02, dtype=np.float32)
+        seq = [2, 2, 0, 2, 3]  # А, (dup А), blank, А, Б -> "ААБ"
+        for t, idx in enumerate(seq):
+            probs[0, t, idx] = 0.90
+        text, conf = ctc_greedy_decode(probs, ["", "'", "А", "Б", "В", " "])
+        self.assertEqual(text, "ААБ")
+        self.assertAlmostEqual(conf, 0.9, places=4)
+
+        # Тест извлечения двух текстовых областей (верх и низ) в порядке чтения.
+        pmap = np.zeros((160, 320), dtype=np.float32)
+        pmap[20:34, 40:140] = 0.92
+        pmap[110:124, 30:220] = 0.95
+        boxes = extract_boxes_from_prob_map(pmap, orig_size=(640, 320), resized_size=(320, 160))
+        self.assertEqual(len(boxes), 2)
+        self.assertLess(boxes[0][1], boxes[1][1])
+
+        # Тест фильтрации кнопок UI и сборки диалога с авто-спикером.
+        speakers = load_known_speakers(PROJECT_ROOT / "arknights_dict" / "character_voices.json")
+        raw_lines = [
+            OCRLine("AUTO SKIP", 0.98, (500, 10, 620, 30)),
+            OCRLine("Кальцит", 0.99, (40, 210, 140, 235)),
+            OCRLine("Мы выдвигаемся в Каздель.", 0.96, (40, 240, 420, 270)),
+            OCRLine("12:34 / 45:00", 0.99, (10, 300, 120, 318)),
+            OCRLine("шумный артефакт", 0.40, (200, 50, 300, 70)),
+        ]
+        kept = filter_ui_lines(raw_lines, min_confidence=0.60)
+        self.assertEqual([ln.text for ln in kept], ["Кальцит", "Мы выдвигаемся в Каздель."])
+        self.assertEqual(assemble_dialogue(kept, known_speakers=speakers), "Кальцит: Мы выдвигаемся в Каздель.")
+
+        # Тест полноэкранного OCRWatcher в режиме ppocr.
+        frame1 = _make_dark_scene_with_white_box(rect=(30, 30, 260, 60), noise_seed=1)
+        frame2 = _make_dark_scene_with_white_box(rect=(30, 120, 280, 150), noise_seed=2)
+        ppocr_calls = 0
+
+        def fake_ppocr(img: Image.Image) -> list[OCRLine]:
+            nonlocal ppocr_calls
+            ppocr_calls += 1
+            if ppocr_calls == 1:
+                return [
+                    OCRLine("AUTO", 0.99, (250, 5, 310, 20)),
+                    OCRLine("Амия осмотрела сектор.", 0.95, (30, 30, 260, 60)),
+                ]
+            return [
+                OCRLine("Кальцит", 0.99, (30, 110, 110, 130)),
+                OCRLine("Переходим к плану Б.", 0.97, (30, 132, 280, 155)),
+            ]
+
+        ppocr_watcher = OCRWatcher(
+            crop_box=parse_crop_box("0.0,0.05,1.0,1.0"),
+            engine="ppocr",
+            pixel_diff_threshold=0.005,
+            known_speakers=speakers,
+            ppocr_fn=fake_ppocr,
+        )
+        self.assertEqual(ppocr_watcher.step(frame1), "Амия осмотрела сектор.")
+        # Повтор того же кадра пропускается без вызова нейросети.
+        self.assertIsNone(ppocr_watcher.step(frame1))
+        self.assertEqual(ppocr_calls, 1)
+        # Сдвиг текста в другую часть экрана распознаётся.
+        self.assertEqual(ppocr_watcher.step(frame2), "Кальцит: Переходим к плану Б.")
+        self.assertEqual(ppocr_calls, 2)
+
+        # Проверка mock calibration для ppocr -> сохранение ocr_debug_boxes.png.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src = tmp_dir / "screen.png"
+            frame2.save(src)
+            from unittest.mock import patch
+
+            with patch.object(PPOCRv5Onnx, "recognize_image", return_value=[OCRLine("Тест", 0.99, (10, 10, 80, 30))]), patch.object(
+                PPOCRv5Onnx, "__init__", lambda self, **kwargs: None
+            ):
+                rc = ocr_watcher_main(
+                    [
+                        "--calibrate",
+                        "--engine",
+                        "ppocr",
+                        "--image-file",
+                        str(src),
+                        "--save-dir",
+                        str(tmp_dir),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue((tmp_dir / "ocr_debug_boxes.png").is_file())
 
     def test_audio_worker_queue_and_interrupt_with_http_server(self) -> None:
         silero = SileroOnnxTTS(speaker="eugene", engine=_MockSileroEngine())

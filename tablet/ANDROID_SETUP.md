@@ -232,16 +232,16 @@ python3 -m unittest discover -s tests
 
 ## Шаг 6. Автоматическая озвучка YouTube / сюжета с экрана (без TalkBack)
 
-Чтобы не пользоваться встроенным TalkBack / Select-to-Speak и не нажимать кнопки вручную на каждой фразе, в проекте есть фоновый OCR-наблюдатель [`tablet/ocr_watcher.py`](ocr_watcher.py). Он сам снимает экран в фоне через **Shizuku (`rish`)**, распознаёт кириллицу в заданной области с помощью **Tesseract (`rus+eng`)** и озвучивает новые реплики напрямую через `http://127.0.0.1:5000/tts` и `play-audio` — **TalkBack и TTS Server 0.9 при этом вообще не нужны**.
+Чтобы не пользоваться встроенным TalkBack / Select-to-Speak и не нажимать кнопки вручную на каждой фразе, в проекте есть полноэкранный OCR-наблюдатель [`tablet/ocr_watcher.py`](ocr_watcher.py). Он сам снимает экран в фоне через **Shizuku (`rish`)**, находит и читает текст **в любом месте экрана и на любом фоне** (тёмном, светлом, пёстром, полупрозрачном) с помощью нейросетевых моделей **PP-OCRv5 ONNX (`det` + `eslav_PP-OCRv5_mobile_rec`)** без OpenCV и озвучивает новые реплики напрямую через `http://127.0.0.1:5000/tts` и `play-audio` — **TalkBack и TTS Server 0.9 при этом вообще не нужны**.
 
 > **Важно:** для захвата кадра через `screencap` экран с открытым видео YouTube должен оставаться включённым.
 
-1. **Установите OCR-пакеты в Termux (одной командой, без компиляции):**
+1. **Установите OCR-пакеты и модели PP-OCRv5 в Termux (одной командой, ~12.5 МБ):**
    ```bash
    cd ~/TTS_OCR
    bash tablet/setup_ocr_termux.sh
    ```
-   Скрипт поставит `tesseract`, `python-pillow`, `play-audio` и скачает быстрые модели `rus.traineddata` / `eng.traineddata` (`tessdata_fast`).
+   Скрипт поставит бинарники `python-pillow`, `play-audio`, `curl`, скачает `PP-OCRv5_mobile_det` + `eslav_PP-OCRv5_mobile_rec` поверх уже установленного `onnxruntime` и проверит работу без компиляции OpenCV. *(При желании добавить запасной движок `--engine tesseract` запустите `bash tablet/setup_ocr_termux.sh --with-tesseract`.)*
 
 2. **Настройте Shizuku (без root):**
    - Установите **Shizuku** (`https://github.com/RikkaApps/Shizuku/releases`) и запустите его через **Настройки разработчика → Отладка по Wi-Fi** (*Wireless Debugging*).
@@ -255,25 +255,25 @@ python3 -m unittest discover -s tests
      ```
      Ожидаемый вывод: `shell`.
 
-3. **Откалибруйте область текста на паузе YouTube:**
+3. **Проверьте распознавание на живом кадре YouTube (пауза):**
    - Убедитесь, что в первой сессии Termux запущен TTS-сервер (`./tablet/start_termux.sh eugene`).
    - Откройте видео в YouTube на весь экран, поставьте паузу на любой реплике и во второй сессии Termux выполните:
      ```bash
      cd ~/TTS_OCR
-     python3 tablet/ocr_watcher.py --calibrate --crop 0.08,0.70,0.92,0.97
+     python3 tablet/ocr_watcher.py --calibrate
      ```
-   - Откройте сохранённые снимки `/sdcard/Download/ocr_crop_raw.png` (что именно вырезалось) и `ocr_crop_preprocessed.png` (очищенный от тёмного фона белый текст) и при необходимости подправьте доли `x1,y1,x2,y2`.
+   - По умолчанию сканируется весь экран, кроме верхних 5% системного статус-бара (`0.0,0.05,1.0,1.0`). Скрипт выведет каждую найденную строку с оценкой уверенности (`OK`/`SKIP`) и сохранит `/sdcard/Download/ocr_debug_boxes.png` с обведёнными рамками.
 
 4. **Запустите автоматическую озвучку:**
    ```bash
    cd ~/TTS_OCR
-   ./tablet/start_ocr.sh --crop 0.08,0.70,0.92,0.97 --speed 1.25
+   ./tablet/start_ocr.sh --speed 1.25
    ```
-   Полезные режимы:
+   Полезные опции:
    - `--playback queue` *(по умолчанию)* — дочитывает текущую реплику и сразу читает следующую из очереди;
    - `--playback interrupt` — мгновенно прерывает предыдущую реплику, если на экране появилась новая;
-   - `--speaker-crop x1,y1,x2,y2` — отдельная область имени персонажа над диалогом (в паре с `--auto-speaker` на TTS-сервере);
-   - `--text-threshold 165` — порог яркости белого текста (повышайте до `180–200`, если пробивается яркий фон, или снижайте до `140`, если шрифт тусклый; для тёмного текста на светлом фоне добавьте `--light-bg`).
+   - `--min-confidence 0.60` — порог уверенности нейросети (`0..1`) для отсечения случайного шума на фоне;
+   - `--crop x1,y1,x2,y2` — при желании можно ограничить зону поиска (например, `0.05,0.10,0.95,0.98`, чтобы убрать края плеера).
 
 ---
 
@@ -314,5 +314,5 @@ python3 arknights_dict/review_unknown.py --ignore "Второстепенное"
 | `Connection refused` на `127.0.0.1:5000` | Сервер в Termux не запущен или выгружен системой. Запустите `./tablet/start_termux.sh eugene` и проверьте настройки батареи (Шаг 5). |
 | Вспышка `NoSuchMethodException: onLoadData` в TTS Server | Особенность сборки `0.9_202307261647`: нажмите **OK**, на работу плагина не влияет. |
 | `Permission denied` / ошибка `dex` при запуске `~/rish` на Android 14+ | Файлы `rish` и `rish_shizuku.dex` должны лежать внутри Termux (`~/`), а не в `/sdcard/`, и иметь права `chmod +x ~/rish`. Перед запуском убедитесь, что служба Shizuku запущена. |
-| `ocr_watcher.py` не видит текст или читает фоновый мусор | Сделайте калибровку на паузе видео (`python3 tablet/ocr_watcher.py --calibrate`), откройте `/sdcard/Download/ocr_crop_raw.png` и `ocr_crop_preprocessed.png`, сузьте `--crop` и подберите `--text-threshold` (обычно `150–190`). |
+| `ocr_watcher.py` не видит текст или читает лишние надписи интерфейса | Сделайте калибровку на паузе видео (`python3 tablet/ocr_watcher.py --calibrate`), откройте `/sdcard/Download/ocr_debug_boxes.png` и скорректируйте `--min-confidence` (например, `0.70`) или `--crop`. |
 | Конфликт подписи при установке Termux APK | Ставьте все APK Termux только с GitHub (`termux/termux-app`); при переходе с F-Droid/Google Play предварительно удалите старый Termux. |

@@ -1,4 +1,4 @@
-"""Автономный экранный OCR-наблюдатель для Termux (Shizuku rish + Tesseract + локальный Silero TTS)."""
+"""Автономный экранный OCR-наблюдатель для Termux (Shizuku rish + PP-OCRv5 ONNX / Tesseract + Silero TTS)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,21 +22,48 @@ import urllib.error
 import urllib.request
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from arknights_dict.text_processor import clean_ocr_text  # noqa: E402
+from tablet.ppocr_onnx import OCRLine, PPOCRv5Onnx  # noqa: E402
 
 
-DEFAULT_CROP = "0.08,0.70,0.92,0.97"
+DEFAULT_CROP = "0.0,0.05,1.0,1.0"
 DEFAULT_RISH_PATHS = (
     Path.home() / "rish",
     Path(os.environ.get("PREFIX", "/usr")) / "bin" / "rish",
 )
 AUDIO_PLAYERS = ("play-audio", "mpv", "aplay", "paplay", "ffplay")
+
+UI_NOISE_TOKENS = frozenset(
+    {
+        "AUTO",
+        "SKIP",
+        "LOG",
+        "1X",
+        "2X",
+        "MENU",
+        "HIDE",
+        "HD",
+        "CC",
+        "LIVE",
+        "REC",
+        "PAUSE",
+        "PLAY",
+        "SUB",
+        "NEXT",
+        "PREV",
+        "BACK",
+        "OK",
+    }
+)
+YOUTUBE_TIME_RE = re.compile(
+    r"^\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*/\s*\d{1,2}:\d{2}(?::\d{2})?)?\s*$"
+)
 
 
 @dataclass(frozen=True)
@@ -87,8 +115,6 @@ def preprocess_for_ocr(
     if invert_light_text:
         arr = np.asarray(gray, dtype=np.uint8)
         threshold = max(1, min(254, int(text_threshold)))
-        # Пиксели темнее порога (фон/анимация) сначала очищаются в чистый белый (255),
-        # чтобы при последующем апскейле фоновый шум не давал паразитных ореолов.
         cleaned = np.full_like(arr, 255)
         mask = arr >= threshold
         if np.any(mask):
@@ -106,9 +132,9 @@ def compute_change_score(
     prev_img: Image.Image | None,
     curr_img: Image.Image,
     *,
-    size: tuple[int, int] = (160, 48),
+    size: tuple[int, int] = (160, 90),
 ) -> float:
-    """Вычисляет среднюю нормированную разность (0.0..1.0) двух предобработанных кропов."""
+    """Вычисляет среднюю нормированную разность (0.0..1.0) двух кадров."""
     if prev_img is None:
         return 1.0
     a = np.asarray(prev_img.resize(size, Image.Resampling.BILINEAR), dtype=np.float32)
@@ -148,6 +174,53 @@ def run_tesseract_ocr(
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"Ошибка Tesseract (код {proc.returncode}): {err}")
     return proc.stdout.decode("utf-8", errors="replace").strip()
+
+
+def load_known_speakers(path: Path | None) -> set[str]:
+    """Загружает множество имён персонажей в нижнем регистре из character_voices.json."""
+    if path is None or not path.is_file():
+        return set()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return {str(k).strip().lower() for k in raw.keys() if str(k).strip()}
+
+
+def filter_ui_lines(lines: list[OCRLine], min_confidence: float = 0.60) -> list[OCRLine]:
+    """Отфильтровывает неуверенные распознавания, кнопки интерфейса и таймкоды YouTube."""
+    kept: list[OCRLine] = []
+    for line in lines:
+        if line.confidence < min_confidence:
+            continue
+        cleaned = clean_ocr_text(line.text)
+        if not cleaned:
+            continue
+        if YOUTUBE_TIME_RE.match(cleaned):
+            continue
+        alnum_count = sum(ch.isalnum() for ch in cleaned)
+        if alnum_count < 2:
+            continue
+        tokens = [tok.strip("[]()|•►▶:.,!?-–— ").upper() for tok in cleaned.split()]
+        tokens = [tok for tok in tokens if tok]
+        if tokens and all(tok in UI_NOISE_TOKENS for tok in tokens):
+            continue
+        kept.append(OCRLine(text=cleaned, confidence=line.confidence, box=line.box))
+    return kept
+
+
+def assemble_dialogue(lines: list[OCRLine], known_speakers: set[str] | None = None) -> str:
+    """Объединяет отфильтрованные строки в текст, выделяя имя персонажа для --auto-speaker."""
+    if not lines:
+        return ""
+    texts = [clean_ocr_text(line.text) for line in lines if clean_ocr_text(line.text)]
+    if not texts:
+        return ""
+
+    if len(texts) >= 2 and known_speakers:
+        first_candidate = texts[0].strip(" :;-–—")
+        if 1 <= len(first_candidate.split()) <= 2 and first_candidate.lower() in known_speakers:
+            rest = " ".join(texts[1:]).strip()
+            if rest:
+                return f"{first_candidate}: {rest}"
+    return " ".join(texts)
 
 
 def normalize_for_compare(text: str) -> str:
@@ -370,44 +443,76 @@ class TTSAudioWorker:
 
 
 class OCRWatcher:
-    """Отслеживает изменения текстовой области экрана и передаёт новые реплики на озвучку."""
+    """Отслеживает изменения экрана и передаёт новые реплики на озвучку (PP-OCRv5 или Tesseract)."""
 
     def __init__(
         self,
         *,
         crop_box: CropBox,
         speaker_box: CropBox | None = None,
-        pixel_diff_threshold: float = 0.008,
+        engine: str = "ppocr",
+        pixel_diff_threshold: float = 0.005,
         text_threshold: int = 165,
         invert_light_text: bool = True,
         min_chars: int = 4,
+        min_confidence: float = 0.60,
         dedup_similarity: float = 0.85,
+        known_speakers: set[str] | None = None,
+        ppocr_fn: Callable[[Image.Image], list[OCRLine]] | None = None,
         ocr_fn: Callable[[Image.Image], str] | None = None,
         lang: str = "rus+eng",
         psm: int = 6,
+        ocr_model_dir: str | Path | None = None,
+        det_max_side: int = 960,
     ) -> None:
+        if engine not in {"ppocr", "tesseract"}:
+            raise ValueError(f"Неизвестный OCR-движок: '{engine}'")
         self.crop_box = crop_box
         self.speaker_box = speaker_box
+        self.engine = engine
         self.pixel_diff_threshold = max(0.0, float(pixel_diff_threshold))
         self.text_threshold = text_threshold
         self.invert_light_text = invert_light_text
         self.min_chars = max(1, int(min_chars))
+        self.min_confidence = float(min_confidence)
         self.dedup_similarity = float(dedup_similarity)
-        self._ocr_fn = ocr_fn or (lambda img: run_tesseract_ocr(img, lang=lang, psm=psm))
+        self.known_speakers = known_speakers or set()
 
-        self._prev_preprocessed: Image.Image | None = None
+        self._ocr_fn = ocr_fn or (lambda img: run_tesseract_ocr(img, lang=lang, psm=psm))
+        self._ppocr_fn = ppocr_fn
+        self._ocr_model_dir = ocr_model_dir
+        self._det_max_side = det_max_side
+
+        self._prev_preview: Image.Image | None = None
         self._last_spoken_body: str = ""
+
+    def _ensure_ppocr(self) -> Callable[[Image.Image], list[OCRLine]]:
+        if self._ppocr_fn is None:
+            engine_obj = PPOCRv5Onnx(model_dir=self._ocr_model_dir, max_side=self._det_max_side)
+            self._ppocr_fn = engine_obj.recognize_image
+        return self._ppocr_fn
+
+    def inspect_ppocr(self, frame: Image.Image) -> tuple[Image.Image, list[OCRLine], list[OCRLine], str]:
+        """Распознаёт рабочий кроп через PP-OCRv5 и возвращает (crop, raw_lines, kept_lines, phrase)."""
+        cropped = crop_image(frame, self.crop_box).convert("RGB")
+        raw_lines = self._ensure_ppocr()(cropped)
+        kept_lines = filter_ui_lines(raw_lines, min_confidence=self.min_confidence)
+        phrase = assemble_dialogue(kept_lines, known_speakers=self.known_speakers)
+        return cropped, raw_lines, kept_lines, clean_ocr_text(phrase)
 
     def extract_text(self, frame: Image.Image) -> tuple[str, str]:
         """Возвращает (body_text, speaker_prefix) для одного кадра без проверки дедупликации."""
+        if self.engine == "ppocr":
+            _, _, _, phrase = self.inspect_ppocr(frame)
+            return phrase, ""
+
         cropped_body = crop_image(frame, self.crop_box)
         prep_body = preprocess_for_ocr(
             cropped_body,
             text_threshold=self.text_threshold,
             invert_light_text=self.invert_light_text,
         )
-        raw_body = self._ocr_fn(prep_body)
-        body = clean_ocr_text(raw_body)
+        body = clean_ocr_text(self._ocr_fn(prep_body))
 
         speaker = ""
         if self.speaker_box is not None and body:
@@ -423,21 +528,37 @@ class OCRWatcher:
     def step(self, frame: Image.Image) -> str | None:
         """Обрабатывает один кадр; возвращает новую фразу для TTS либо None."""
         cropped_body = crop_image(frame, self.crop_box)
+
+        if self.engine == "ppocr":
+            preview = cropped_body.convert("L")
+            score = compute_change_score(self._prev_preview, preview, size=(160, 90))
+            if self._prev_preview is not None and score < self.pixel_diff_threshold:
+                return None
+            self._prev_preview = preview
+
+            raw_lines = self._ensure_ppocr()(cropped_body.convert("RGB"))
+            kept_lines = filter_ui_lines(raw_lines, min_confidence=self.min_confidence)
+            phrase = clean_ocr_text(assemble_dialogue(kept_lines, known_speakers=self.known_speakers))
+            if len(normalize_for_compare(phrase)) < self.min_chars:
+                return None
+            if is_duplicate_text(self._last_spoken_body, phrase, self.dedup_similarity):
+                return None
+            self._last_spoken_body = phrase
+            return phrase
+
         prep_body = preprocess_for_ocr(
             cropped_body,
             text_threshold=self.text_threshold,
             invert_light_text=self.invert_light_text,
         )
-
-        score = compute_change_score(self._prev_preprocessed, prep_body)
-        if self._prev_preprocessed is not None and score < self.pixel_diff_threshold:
+        score = compute_change_score(self._prev_preview, prep_body, size=(160, 48))
+        if self._prev_preview is not None and score < self.pixel_diff_threshold:
             return None
-        self._prev_preprocessed = prep_body
+        self._prev_preview = prep_body
 
         body = clean_ocr_text(self._ocr_fn(prep_body))
         if len(normalize_for_compare(body)) < self.min_chars:
             return None
-
         if is_duplicate_text(self._last_spoken_body, body, self.dedup_similarity):
             return None
 
@@ -457,6 +578,15 @@ class OCRWatcher:
         return body
 
 
+def _draw_debug_boxes(image: Image.Image, lines: list[OCRLine], kept_boxes: set[tuple[int, int, int, int]]) -> Image.Image:
+    vis = image.copy()
+    draw = ImageDraw.Draw(vis)
+    for line in lines:
+        color = (40, 230, 80) if line.box in kept_boxes else (220, 70, 70)
+        draw.rectangle(line.box, outline=color, width=2)
+    return vis
+
+
 def _run_calibrate(args: argparse.Namespace, watcher: OCRWatcher) -> int:
     save_dir = Path(args.save_dir).expanduser()
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -468,23 +598,35 @@ def _run_calibrate(args: argparse.Namespace, watcher: OCRWatcher) -> int:
         frame = capture_screen_png(rish_bin)
 
     raw_crop = crop_image(frame, watcher.crop_box)
-    prep_crop = preprocess_for_ocr(
-        raw_crop,
-        text_threshold=args.text_threshold,
-        invert_light_text=not args.light_bg,
-    )
-
     raw_path = save_dir / "ocr_crop_raw.png"
-    prep_path = save_dir / "ocr_crop_preprocessed.png"
     raw_crop.save(raw_path)
-    prep_crop.save(prep_path)
 
-    body, speaker = watcher.extract_text(frame)
-    full_text = f"{speaker}: {body}" if speaker else body
-    print(f"Размер экрана: {frame.size[0]}x{frame.size[1]}")
-    print(f"Сохранено сырое окно:         {raw_path}")
-    print(f"Сохранено для Tesseract:      {prep_path}")
-    print(f"Распознанный текст:           {full_text or '<пусто>'}")
+    print(f"Размер экрана: {frame.size[0]}x{frame.size[1]} (движок: {watcher.engine})")
+    print(f"Сохранено рабочее окно:  {raw_path}")
+
+    if watcher.engine == "ppocr":
+        cropped_rgb, raw_lines, kept_lines, full_text = watcher.inspect_ppocr(frame)
+        debug_img = _draw_debug_boxes(cropped_rgb, raw_lines, {ln.box for ln in kept_lines})
+        debug_path = save_dir / "ocr_debug_boxes.png"
+        debug_img.save(debug_path)
+        print(f"Найдено строк (всего/оставлено): {len(raw_lines)}/{len(kept_lines)}")
+        for ln in raw_lines:
+            mark = "OK" if ln.box in {k.box for k in kept_lines} else "SKIP"
+            print(f"  [{mark} {ln.confidence:.2f}] {ln.box}: {ln.text}")
+        print(f"Сохранено с рамками:     {debug_path}")
+        print(f"Итоговая фраза:          {full_text or '<пусто>'}")
+    else:
+        prep_crop = preprocess_for_ocr(
+            raw_crop,
+            text_threshold=args.text_threshold,
+            invert_light_text=not args.light_bg,
+        )
+        prep_path = save_dir / "ocr_crop_preprocessed.png"
+        prep_crop.save(prep_path)
+        body, speaker = watcher.extract_text(frame)
+        full_text = f"{speaker}: {body}" if speaker else body
+        print(f"Сохранено для Tesseract: {prep_path}")
+        print(f"Распознанный текст:      {full_text or '<пусто>'}")
 
     if args.speak and full_text:
         wav_bytes = request_tts_wav(
@@ -510,35 +652,65 @@ def main(argv: list[str] | None = None) -> int:
         description="Автоматический OCR-наблюдатель экрана для озвучки сюжета через локальный Silero TTS"
     )
     parser.add_argument(
+        "--engine",
+        choices=("ppocr", "tesseract"),
+        default="ppocr",
+        help="OCR-движок: ppocr (PP-OCRv5 ONNX по всему экрану, по умолчанию) или tesseract",
+    )
+    parser.add_argument(
+        "--ocr-model-dir",
+        type=Path,
+        default=None,
+        help="Каталог моделей PP-OCRv5 ONNX (по умолчанию ~/.local/share/tts-ocr/ppocrv5)",
+    )
+    parser.add_argument(
+        "--det-max-side",
+        type=int,
+        default=960,
+        help="Максимальная сторона кадра для детектора PP-OCRv5 (по умолчанию 960)",
+    )
+    parser.add_argument(
+        "--min-confidence",
+        type=float,
+        default=0.60,
+        help="Минимальная уверенность строки PP-OCRv5 (0..1, по умолчанию 0.60)",
+    )
+    parser.add_argument(
+        "--character-voices",
+        type=Path,
+        default=PROJECT_ROOT / "arknights_dict" / "character_voices.json",
+        help="JSON персонажей для выделения префикса 'Имя: текст'",
+    )
+    parser.add_argument(
         "--crop",
         default=DEFAULT_CROP,
-        help=f"Область реплики x1,y1,x2,y2 в долях экрана (по умолчанию {DEFAULT_CROP})",
+        help=f"Рабочая область x1,y1,x2,y2 в долях экрана (по умолчанию {DEFAULT_CROP} — весь экран без статус-бара)",
     )
     parser.add_argument(
         "--speaker-crop",
         default="",
-        help="Необязательная область имени персонажа x1,y1,x2,y2 (под --auto-speaker на сервере)",
+        help="Отдельная область имени персонажа x1,y1,x2,y2 (актуально для --engine tesseract)",
     )
     parser.add_argument("--interval", type=float, default=0.7, help="Интервал опроса экрана в секундах (по умолчанию 0.7)")
     parser.add_argument(
         "--pixel-diff",
         type=float,
-        default=0.008,
-        help="Минимальное изменение кадра (0..1) для запуска OCR (по умолчанию 0.008)",
+        default=0.005,
+        help="Минимальное изменение кадра (0..1) для запуска OCR (по умолчанию 0.005)",
     )
     parser.add_argument(
         "--text-threshold",
         type=int,
         default=165,
-        help="Порог яркости белого текста (0..255, всё темнее становится белым фоном; по умолчанию 165)",
+        help="(Только tesseract) Порог яркости белого текста (по умолчанию 165)",
     )
     parser.add_argument(
         "--light-bg",
         action="store_true",
-        help="Отключить инверсию (использовать, если текст тёмный на светлом фоне)",
+        help="(Только tesseract) Отключить инверсию светлого текста",
     )
-    parser.add_argument("--lang", default="rus+eng", help="Языки Tesseract (по умолчанию rus+eng)")
-    parser.add_argument("--psm", type=int, default=6, help="Режим сегментации Tesseract --psm (по умолчанию 6)")
+    parser.add_argument("--lang", default="rus+eng", help="(Только tesseract) Языки Tesseract")
+    parser.add_argument("--psm", type=int, default=6, help="(Только tesseract) Режим --psm")
     parser.add_argument("--min-chars", type=int, default=4, help="Минимум букв/цифр для озвучки (по умолчанию 4)")
     parser.add_argument(
         "--dedup-similarity",
@@ -561,7 +733,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--calibrate",
         action="store_true",
-        help="Снять 1 кадр, сохранить сырое и обработанное окна в --save-dir, вывести OCR и выйти",
+        help="Снять 1 кадр, сохранить снимки отладки в --save-dir, вывести распознанный текст и выйти",
     )
     parser.add_argument("--image-file", type=Path, default=None, help="Тестовое изображение вместо screencap для калибровки")
     parser.add_argument(
@@ -575,17 +747,23 @@ def main(argv: list[str] | None = None) -> int:
 
     crop_box = parse_crop_box(args.crop)
     speaker_box = parse_crop_box(args.speaker_crop) if args.speaker_crop.strip() else None
+    known_speakers = load_known_speakers(args.character_voices)
 
     watcher = OCRWatcher(
         crop_box=crop_box,
         speaker_box=speaker_box,
+        engine=args.engine,
         pixel_diff_threshold=args.pixel_diff,
         text_threshold=args.text_threshold,
         invert_light_text=not args.light_bg,
         min_chars=args.min_chars,
+        min_confidence=args.min_confidence,
         dedup_similarity=args.dedup_similarity,
+        known_speakers=known_speakers,
         lang=args.lang,
         psm=args.psm,
+        ocr_model_dir=args.ocr_model_dir,
+        det_max_side=args.det_max_side,
     )
 
     if args.calibrate:
@@ -602,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
         player_cmd=player_cmd,
     )
     print(
-        f"OCR-наблюдатель запущен (crop={args.crop}, playback={args.playback}, "
+        f"OCR-наблюдатель запущен (engine={args.engine}, crop={args.crop}, playback={args.playback}, "
         f"интервал={args.interval}s, плеер={Path(player_cmd[0]).name}). Нажмите Ctrl+C для выхода."
     )
     try:

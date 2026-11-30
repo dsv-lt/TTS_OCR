@@ -28,6 +28,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from arknights_dict.character_genders import all_known_character_names  # noqa: E402
 from arknights_dict.text_processor import clean_ocr_text  # noqa: E402
 from tablet.ppocr_onnx import OCRLine, PPOCRv5Onnx  # noqa: E402
 
@@ -486,6 +487,11 @@ class OCRWatcher:
         self._prev_preview: Image.Image | None = None
         self._last_spoken_body: str = ""
 
+    def reset(self) -> None:
+        """Сбрасывает запомненный кадр и последнюю озвученную фразу."""
+        self._prev_preview = None
+        self._last_spoken_body = ""
+
     def _ensure_ppocr(self) -> Callable[[Image.Image], list[OCRLine]]:
         if self._ppocr_fn is None:
             engine_obj = PPOCRv5Onnx(model_dir=self._ocr_model_dir, max_side=self._det_max_side)
@@ -747,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
 
     crop_box = parse_crop_box(args.crop)
     speaker_box = parse_crop_box(args.speaker_crop) if args.speaker_crop.strip() else None
-    known_speakers = load_known_speakers(args.character_voices)
+    known_speakers = all_known_character_names() | load_known_speakers(args.character_voices)
 
     watcher = OCRWatcher(
         crop_box=crop_box,

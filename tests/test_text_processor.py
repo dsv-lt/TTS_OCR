@@ -20,6 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from arknights_dict.build_dict import build_stress_dictionary  # noqa: E402
+from arknights_dict.character_genders import get_character_gender  # noqa: E402
 from arknights_dict.review_unknown import main as review_unknown_main  # noqa: E402
 from arknights_dict.text_processor import (  # noqa: E402
     ArknightsTextProcessor,
@@ -27,6 +28,8 @@ from arknights_dict.text_processor import (  # noqa: E402
     repair_ocr_homoglyphs,
     transliterate_latin_word,
 )
+from tablet.ocr_watcher import OCRWatcher, parse_crop_box  # noqa: E402
+from tablet.ppocr_onnx import OCRLine  # noqa: E402
 from tablet.silero_tts import SileroOnnxTTS  # noqa: E402
 from tablet.tts_server import TTSServiceState, make_handler  # noqa: E402
 
@@ -321,6 +324,116 @@ class TestArknightsSileroTTS(unittest.TestCase):
                 mock_engine.calls[0],
                 ('<speak><prosody rate="120%">Проверка скорости.</prosody></speak>', "eugene", True),
             )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_character_genders_and_dynamic_male_female_voices(self) -> None:
+        self.assertEqual(get_character_gender("Кальцит:"), "female")
+        self.assertEqual(get_character_gender("Доктор"), "male")
+        self.assertEqual(get_character_gender("  «Młynar» "), "male")
+        self.assertEqual(get_character_gender("Нирл"), "female")
+        self.assertIsNone(get_character_gender("НеизвестныйНПС"))
+
+        mock_engine = _MockSileroEngine()
+        silero = SileroOnnxTTS(speaker="eugene", engine=mock_engine)
+        proc = ArknightsTextProcessor(self.dict_dir)
+        state = TTSServiceState(
+            tts=silero,
+            processor=proc,
+            cache_size=4,
+            auto_speaker=True,
+            male_speaker="aidar",
+            female_speaker="baya",
+        )
+
+        # Проверка переопределения male_speaker / female_speaker на уровне state и запроса.
+        wav_female, spk_f = state.synthesize_cached_with_meta("Амия: Начинаем штурм.")
+        self.assertEqual(spk_f, "baya")
+        self.assertTrue(wav_female.startswith(b"RIFF"))
+
+        wav_male, spk_m = state.synthesize_cached_with_meta(
+            "Млынар: Порядок превыше всего.",
+            male_speaker="eugene",
+        )
+        self.assertEqual(spk_m, "eugene")
+        self.assertTrue(wav_male.startswith(b"RIFF"))
+
+    def test_http_server_ocr_tts_endpoint(self) -> None:
+        from PIL import Image
+
+        mock_engine = _MockSileroEngine()
+        silero = SileroOnnxTTS(speaker="eugene", engine=mock_engine)
+        proc = ArknightsTextProcessor(self.dict_dir)
+
+        calls = 0
+
+        def fake_ppocr(img: Image.Image) -> list[OCRLine]:
+            nonlocal calls
+            calls += 1
+            return [
+                OCRLine("Кальцит", 0.99, (40, 200, 140, 230)),
+                OCRLine("Мы выдвигаемся.", 0.97, (40, 240, 320, 270)),
+            ]
+
+        watcher = OCRWatcher(
+            crop_box=parse_crop_box("0.0,0.05,1.0,1.0"),
+            engine="ppocr",
+            pixel_diff_threshold=0.005,
+            known_speakers={"кальцит", "амия", "доктор"},
+            ppocr_fn=fake_ppocr,
+        )
+        state = TTSServiceState(
+            tts=silero,
+            processor=proc,
+            cache_size=8,
+            auto_speaker=True,
+            male_speaker="eugene",
+            female_speaker="xenia",
+            ocr_watcher=watcher,
+        )
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            buf = io.BytesIO()
+            Image.new("RGB", (320, 200), color=(20, 20, 30)).save(buf, format="JPEG")
+            jpeg_bytes = buf.getvalue()
+
+            # 1-й кадр с female_speaker=baya -> 200 OK WAV и заголовок X-OCR-Speaker=baya.
+            req1 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/ocr-tts?speed=1.1&male_speaker=aidar&female_speaker=baya",
+                data=jpeg_bytes,
+                headers={"Content-Type": "image/jpeg"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req1) as resp1:
+                self.assertEqual(resp1.status, 200)
+                self.assertEqual(resp1.headers.get("X-OCR-Speaker"), "baya")
+                self.assertTrue(resp1.read().startswith(b"RIFF"))
+
+            # Повторный такой же кадр -> 204 No Content.
+            req2 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/ocr-tts?speed=1.1&male_speaker=aidar&female_speaker=baya",
+                data=jpeg_bytes,
+                headers={"Content-Type": "image/jpeg"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req2) as resp2:
+                self.assertEqual(resp2.status, 204)
+
+            # После reset=1 тот же кадр озвучивается снова.
+            req3 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/ocr-tts?speed=1.1&male_speaker=aidar&female_speaker=baya&reset=1",
+                data=jpeg_bytes,
+                headers={"Content-Type": "image/jpeg"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req3) as resp3:
+                self.assertEqual(resp3.status, 200)
+                self.assertEqual(resp3.headers.get("X-OCR-Speaker"), "baya")
         finally:
             server.shutdown()
             server.server_close()

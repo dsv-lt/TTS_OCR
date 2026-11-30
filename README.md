@@ -20,9 +20,10 @@
    - 5 студийных русских голосов (`48 кГц`): `eugene`, `aidar`, `xenia`, `baya`, `kseniya`.
    - Встроенный в Silero v5.6 расстановщик ударений и омографов для обычных слов при полном приоритете явных `+`-ударений из словаря Arknights.
    - Плавная регулировка скорости речи через SSML `<prosody rate="...">` и паузы между предложениями.
-3. **Автономная озвучка с экрана Android без TalkBack (`tablet/ocr_watcher.py` + `tablet/ppocr_onnx.py`):**
-   - Фоновый захват всего экрана через **Shizuku (`rish`)**, нейросетевой поиск и чтение кириллицы/латиницы **PP-OCRv5 ONNX (`det` + `eslav_PP-OCRv5_mobile_rec`)** поверх `onnxruntime` + `Pillow` (без `OpenCV`, работает на любом фоне — тёмном, светлом и полупрозрачном — и в любой точке экрана).
-   - Отсечение кнопок интерфейса (`AUTO`, `SKIP`, таймкоды YouTube), дедупликация цельных реплик и прямое воспроизведение через `play-audio` / `mpv`.
+3. **Плавающая кнопка Android + автозапуск Termux (`android_app/` + `POST /ocr-tts`):**
+   - Компактное Android-приложение (Kotlin, собирается в GitHub Actions) рисует перетаскиваемую кнопку сбоку экрана: **1 нажатие — старт/пауза** без Shizuku, без TalkBack и без ручного открытия Termux перед каждым чтением (`RUN_COMMAND`).
+   - В приложении выбираются **1 мужской и 1 женский голос** — сервер автоматически определяет пол персонажа по [`arknights_dict/character_genders.py`](arknights_dict/character_genders.py).
+   - Полноэкранный OCR **PP-OCRv5 ONNX (`det` + `eslav_PP-OCRv5_mobile_rec`)** поверх `onnxruntime` + `Pillow` (без `OpenCV`) читает текст в любой части экрана и на любом фоне (тёмном, светлом и полупрозрачном).
 4. **Интеграция с Android System TTS (`tablet/tts_server_plugin.js`):**
    - Плагин для **TTS Server 0.9** (Rhino JS + `EditorJS`), позволяющий при желании подключить локальный Silero как системный синтезатор Android (браузеры, читалки).
 
@@ -32,9 +33,9 @@
 
 | Путь | Назначение |
 | :--- | :--- |
-| [`arknights_dict/`](arknights_dict/GLOSSARY_GUIDE.md) | Словарь ударений Arknights, очистка OCR-омоглифов, [`review_unknown.py`](arknights_dict/review_unknown.py), [`character_voices.json`](arknights_dict/character_voices.json) и `ArknightsTextProcessor` |
-| [`tablet/silero_tts.py`](tablet/silero_tts.py) | Обёртка над `silero-onnx-tts` (`v5_6_ru`, `48 кГц`, разбивка на фразы, SSML-скорость) |
-| [`tablet/tts_server.py`](tablet/tts_server.py) | Локальный HTTP-сервер (`GET /`, `/health`, `GET/POST /tts`, `POST /reload-dict`, LRU-кэш, `--auto-speaker`) |
+| [`arknights_dict/`](arknights_dict/GLOSSARY_GUIDE.md) | Словарь ударений Arknights, [`character_genders.py`](arknights_dict/character_genders.py) (М/Ж), очистка OCR-омоглифов и [`review_unknown.py`](arknights_dict/review_unknown.py) |
+| [`android_app/`](android_app/app/src/main/java/com/dsvlt/ttsocroverlay/OverlayOcrService.kt) | Android-приложение с плавающей кнопкой (`MediaProjection` + автозапуск Termux `RUN_COMMAND` + выбор М/Ж голосов) |
+| [`tablet/tts_server.py`](tablet/tts_server.py) | Локальный HTTP-сервер (`GET /health`, `GET/POST /tts`, `POST /ocr-tts`, `POST /ocr-reset`, `POST /reload-dict`) |
 | [`tablet/setup_termux.sh`](tablet/setup_termux.sh) | Однокомандный установщик и обновитель зависимостей + `v5_6_ru` в Termux |
 | [`tablet/start_termux.sh`](tablet/start_termux.sh) | Скрипт запуска в Termux с `termux-wake-lock` |
 | [`tablet/tts_server_plugin.js`](tablet/tts_server_plugin.js) | Плагин для Android **TTS Server 0.9** |

@@ -8,6 +8,11 @@ if command -v termux-wake-lock >/dev/null 2>&1; then
   termux-wake-lock || true
 fi
 
+if command -v curl >/dev/null 2>&1 && curl -sf http://127.0.0.1:5000/health >/dev/null 2>&1; then
+  echo "TTS-сервер уже запущен на http://127.0.0.1:5000"
+  exit 0
+fi
+
 cd "${PROJECT_DIR}"
 
 SPEAKER="${1:-eugene}"

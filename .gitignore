@@ -26,3 +26,9 @@ unknown_words.txt
 
 # Keep dictionary JSONs tracked
 !arknights_dict/*.json
+
+# Android Gradle build artifacts
+android_app/.gradle/
+android_app/build/
+android_app/app/build/
+android_app/local.properties

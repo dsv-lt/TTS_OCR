@@ -1,9 +1,10 @@
-"""Локальный HTTP TTS-сервер для Android / ПК на базе Silero v5.6 ONNX (127.0.0.1:5000)."""
+"""Локальный HTTP TTS/OCR-сервер для Android / ПК на базе Silero v5.6 ONNX (127.0.0.1:5000)."""
 
 from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+import io
 import json
 import re
 import sys
@@ -11,15 +12,19 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Callable
+from urllib.parse import parse_qs, quote, urlparse
+
+from PIL import Image
 
 # Добавляем корень репозитория в sys.path при прямом запуске из Termux.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from arknights_dict.character_genders import all_known_character_names, get_character_gender  # noqa: E402
 from arknights_dict.text_processor import ArknightsTextProcessor  # noqa: E402
+from tablet.ocr_watcher import OCRWatcher, parse_crop_box  # noqa: E402
 from tablet.silero_tts import SileroOnnxTTS  # noqa: E402
 
 
@@ -36,7 +41,7 @@ def load_character_voices(path: Path | None) -> dict[str, str]:
 
 
 class TTSServiceState:
-    """Потокобезопасное состояние сервера (Silero ONNX + словарь Arknights + LRU-кэш)."""
+    """Потокобезопасное состояние сервера (Silero ONNX + PP-OCRv5 ONNX + словарь Arknights + LRU-кэш)."""
 
     def __init__(
         self,
@@ -46,6 +51,10 @@ class TTSServiceState:
         auto_speaker: bool = False,
         character_voices_path: Path | None = None,
         default_speed: float = 1.0,
+        male_speaker: str = "eugene",
+        female_speaker: str = "xenia",
+        ocr_watcher: OCRWatcher | None = None,
+        ocr_factory: Callable[[], OCRWatcher] | None = None,
     ) -> None:
         self.tts = tts
         self.processor = processor
@@ -53,20 +62,37 @@ class TTSServiceState:
         self.auto_speaker = auto_speaker
         self.character_voices_path = character_voices_path
         self.default_speed = round(max(0.4, min(2.5, float(default_speed))), 2)
+        self.male_speaker = self.tts.resolve_speaker(male_speaker)
+        self.female_speaker = self.tts.resolve_speaker(female_speaker)
         self.character_voices: dict[str, str] = load_character_voices(character_voices_path)
+        self.ocr_watcher = ocr_watcher
+        self._ocr_factory = ocr_factory
         self._cache: OrderedDict[tuple[str, float, str], bytes] = OrderedDict()
         self.lock = threading.Lock()
+
+    def known_speakers_set(self) -> set[str]:
+        """Возвращает объединённый набор известных имён персонажей (из кода и JSON)."""
+        return all_known_character_names() | set(self.character_voices.keys())
 
     def reload_dictionaries(self) -> int:
         """Перезагружает словарь ударений и карту персонажей, сбрасывая кэш аудио."""
         with self.lock:
             self.processor.reload()
             self.character_voices = load_character_voices(self.character_voices_path)
+            if self.ocr_watcher is not None:
+                self.ocr_watcher.known_speakers = self.known_speakers_set()
             self._cache.clear()
             return len(self.processor.stress_dict)
 
-    def resolve_dialogue_speaker(self, text: str, explicit_speaker: str | None) -> tuple[str, str | None]:
-        """Если включён auto_speaker и строка начинается с 'Имя: ...', подставляет голос персонажа."""
+    def resolve_dialogue_speaker(
+        self,
+        text: str,
+        explicit_speaker: str | None,
+        *,
+        male_speaker: str | None = None,
+        female_speaker: str | None = None,
+    ) -> tuple[str, str | None]:
+        """При auto_speaker=True подбирает мужской/женский голос по имени персонажа в 'Имя: реплика'."""
         if not self.auto_speaker:
             return text, explicit_speaker
 
@@ -78,30 +104,137 @@ class TTSServiceState:
         if not body:
             return text, explicit_speaker
 
+        gender = get_character_gender(raw_name)
+        if gender == "male":
+            return body, (male_speaker.strip() if male_speaker and male_speaker.strip() else self.male_speaker)
+        if gender == "female":
+            return body, (female_speaker.strip() if female_speaker and female_speaker.strip() else self.female_speaker)
+
         mapped = self.character_voices.get(raw_name.lower())
         if mapped:
             return body, mapped
         return text, explicit_speaker
 
-    def synthesize_cached(self, text: str, speed: float = 1.0, speaker: str | None = None) -> bytes:
-        """Готовит текст, проверяет LRU-кэш и при промахе синтезирует WAV."""
+    def _synthesize_cached_locked(
+        self,
+        text: str,
+        *,
+        speed: float = 1.0,
+        speaker: str | None = None,
+        male_speaker: str | None = None,
+        female_speaker: str | None = None,
+    ) -> tuple[bytes, str]:
         effective_speed = round(max(0.4, min(2.5, float(speed) * self.default_speed)), 2)
+        clean_text, routed_speaker = self.resolve_dialogue_speaker(
+            text,
+            speaker,
+            male_speaker=male_speaker,
+            female_speaker=female_speaker,
+        )
+        active_speaker = self.tts.resolve_speaker(routed_speaker)
+        prepared = self.processor.process(clean_text, allowed_chars=self.tts.allowed_chars)
+        cache_key = (prepared, effective_speed, active_speaker)
+
+        if self.cache_size > 0 and cache_key in self._cache:
+            self._cache.move_to_end(cache_key)
+            return self._cache[cache_key], active_speaker
+
+        wav_bytes = self.tts.synthesize_wav_bytes(prepared, speed=effective_speed, speaker=active_speaker)
+        if self.cache_size > 0:
+            self._cache[cache_key] = wav_bytes
+            while len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
+        return wav_bytes, active_speaker
+
+    def synthesize_cached_with_meta(
+        self,
+        text: str,
+        speed: float = 1.0,
+        speaker: str | None = None,
+        *,
+        male_speaker: str | None = None,
+        female_speaker: str | None = None,
+    ) -> tuple[bytes, str]:
+        """Готовит текст, проверяет LRU-кэш и при промахе синтезирует WAV, возвращая (wav, speaker)."""
         with self.lock:
-            clean_text, routed_speaker = self.resolve_dialogue_speaker(text, speaker)
-            active_speaker = self.tts.resolve_speaker(routed_speaker)
-            prepared = self.processor.process(clean_text, allowed_chars=self.tts.allowed_chars)
-            cache_key = (prepared, effective_speed, active_speaker)
+            return self._synthesize_cached_locked(
+                text,
+                speed=speed,
+                speaker=speaker,
+                male_speaker=male_speaker,
+                female_speaker=female_speaker,
+            )
 
-            if self.cache_size > 0 and cache_key in self._cache:
-                self._cache.move_to_end(cache_key)
-                return self._cache[cache_key]
+    def synthesize_cached(
+        self,
+        text: str,
+        speed: float = 1.0,
+        speaker: str | None = None,
+        *,
+        male_speaker: str | None = None,
+        female_speaker: str | None = None,
+    ) -> bytes:
+        """Готовит текст, проверяет LRU-кэш и при промахе синтезирует WAV."""
+        wav_bytes, _ = self.synthesize_cached_with_meta(
+            text,
+            speed=speed,
+            speaker=speaker,
+            male_speaker=male_speaker,
+            female_speaker=female_speaker,
+        )
+        return wav_bytes
 
-            wav_bytes = self.tts.synthesize_wav_bytes(prepared, speed=effective_speed, speaker=active_speaker)
-            if self.cache_size > 0:
-                self._cache[cache_key] = wav_bytes
-                while len(self._cache) > self.cache_size:
-                    self._cache.popitem(last=False)
-            return wav_bytes
+    def _get_ocr_watcher_locked(self) -> OCRWatcher:
+        if self.ocr_watcher is None:
+            if self._ocr_factory is None:
+                raise RuntimeError("OCR-наблюдатель не настроен на сервере.")
+            self.ocr_watcher = self._ocr_factory()
+        return self.ocr_watcher
+
+    def reset_ocr(self) -> None:
+        """Сбрасывает историю распознанных кадров OCR."""
+        with self.lock:
+            if self.ocr_watcher is not None:
+                self.ocr_watcher.reset()
+
+    def process_ocr_frame(
+        self,
+        image_bytes: bytes,
+        *,
+        speed: float = 1.0,
+        speaker: str | None = None,
+        male_speaker: str | None = None,
+        female_speaker: str | None = None,
+        reset: bool = False,
+    ) -> tuple[bytes | None, str, str]:
+        """Распознаёт кадр экрана и при появлении новой реплики синтезирует WAV."""
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            rgb_frame = img.convert("RGB")
+
+        with self.lock:
+            watcher = self._get_ocr_watcher_locked()
+            if reset:
+                watcher.reset()
+            phrase = watcher.step(rgb_frame)
+            if not phrase or not phrase.strip():
+                return None, "", ""
+            wav_bytes, active_speaker = self._synthesize_cached_locked(
+                phrase,
+                speed=speed,
+                speaker=speaker,
+                male_speaker=male_speaker,
+                female_speaker=female_speaker,
+            )
+            return wav_bytes, phrase, active_speaker
+
+
+def _parse_float_param(value: str | None, default: float = 1.0) -> float:
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        return default
 
 
 def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
@@ -114,10 +247,13 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_wav(self, wav_bytes: bytes) -> None:
+        def _send_wav(self, wav_bytes: bytes, extra_headers: dict[str, str] | None = None) -> None:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "audio/wav")
             self.send_header("Content-Length", str(len(wav_bytes)))
+            if extra_headers:
+                for hdr, val in extra_headers.items():
+                    self.send_header(hdr, val)
             self.end_headers()
             self.wfile.write(wav_bytes)
 
@@ -128,22 +264,46 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
                 "model": str(state.tts.model_path),
                 "sample_rate": state.tts.sample_rate,
                 "speaker": state.tts.default_speaker,
+                "male_speaker": state.male_speaker,
+                "female_speaker": state.female_speaker,
                 "speakers": state.tts.speakers,
                 "default_speed": state.default_speed,
                 "sentence_pause": state.tts.sentence_pause_sec,
                 "auto_speaker": state.auto_speaker,
+                "ocr_enabled": state.ocr_watcher is not None or state._ocr_factory is not None,
+                "known_characters": len(state.known_speakers_set()),
                 "character_voices": len(state.character_voices),
                 "dict_entries": len(state.processor.stress_dict),
                 "cache_items": len(state._cache),
-                "endpoints": ["GET /", "GET /health", "GET|POST /tts", "POST /reload-dict"],
+                "endpoints": [
+                    "GET /",
+                    "GET /health",
+                    "GET|POST /tts",
+                    "POST /ocr-tts",
+                    "POST /ocr-reset",
+                    "POST /reload-dict",
+                ],
             }
 
-        def _synthesize_response(self, text: str, speed: float, speaker: str | None = None) -> None:
+        def _synthesize_response(
+            self,
+            text: str,
+            speed: float,
+            speaker: str | None = None,
+            male_speaker: str | None = None,
+            female_speaker: str | None = None,
+        ) -> None:
             if not text.strip():
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Параметр text пуст"})
                 return
-            wav_bytes = state.synthesize_cached(text, speed=speed, speaker=speaker)
-            self._send_wav(wav_bytes)
+            wav_bytes, active_speaker = state.synthesize_cached_with_meta(
+                text,
+                speed=speed,
+                speaker=speaker,
+                male_speaker=male_speaker,
+                female_speaker=female_speaker,
+            )
+            self._send_wav(wav_bytes, extra_headers={"X-TTS-Speaker": active_speaker})
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
@@ -155,11 +315,16 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
                 params = parse_qs(parsed.query)
                 text = params.get("text", [""])[0]
                 speaker = (params.get("speaker") or params.get("voice") or [None])[0]
-                try:
-                    speed = float(params.get("speed", ["1.0"])[0])
-                except ValueError:
-                    speed = 1.0
-                self._synthesize_response(text, speed, speaker=speaker)
+                male_speaker = (params.get("male_speaker") or [None])[0]
+                female_speaker = (params.get("female_speaker") or [None])[0]
+                speed = _parse_float_param(params.get("speed", ["1.0"])[0], default=1.0)
+                self._synthesize_response(
+                    text,
+                    speed,
+                    speaker=speaker,
+                    male_speaker=male_speaker,
+                    female_speaker=female_speaker,
+                )
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Неизвестный маршрут"})
@@ -171,17 +336,65 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"status": "reloaded", "dict_entries": count})
                 return
 
+            if parsed.path == "/ocr-reset":
+                state.reset_ocr()
+                self._send_json(HTTPStatus.OK, {"status": "reset"})
+                return
+
+            content_len = int(self.headers.get("Content-Length", "0"))
+            raw_bytes = self.rfile.read(content_len) if content_len > 0 else b""
+
+            if parsed.path == "/ocr-tts":
+                if not raw_bytes:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Пустое тело изображения"})
+                    return
+                params = parse_qs(parsed.query)
+                speed = _parse_float_param(params.get("speed", ["1.0"])[0], default=1.0)
+                speaker = (params.get("speaker") or params.get("voice") or [None])[0]
+                male_speaker = (params.get("male_speaker") or [None])[0]
+                female_speaker = (params.get("female_speaker") or [None])[0]
+                reset_flag = params.get("reset", ["0"])[0].lower() in {"1", "true", "yes"}
+                try:
+                    wav_bytes, phrase, active_speaker = state.process_ocr_frame(
+                        raw_bytes,
+                        speed=speed,
+                        speaker=speaker,
+                        male_speaker=male_speaker,
+                        female_speaker=female_speaker,
+                        reset=reset_flag,
+                    )
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Ошибка обработки кадра: {exc}"})
+                    return
+
+                if wav_bytes is None:
+                    self.send_response(HTTPStatus.NO_CONTENT)
+                    self.send_header("X-OCR-Status", "unchanged")
+                    self.end_headers()
+                    return
+
+                self._send_wav(
+                    wav_bytes,
+                    extra_headers={
+                        "X-OCR-Status": "spoken",
+                        "X-OCR-Speaker": active_speaker,
+                        "X-OCR-Text": quote(phrase, safe=""),
+                    },
+                )
+                return
+
             if parsed.path != "/tts":
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Неизвестный маршрут"})
                 return
 
-            content_len = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(content_len).decode("utf-8", errors="replace") if content_len > 0 else ""
+            raw_body = raw_bytes.decode("utf-8", errors="replace")
             ctype = self.headers.get("Content-Type", "").lower()
 
             text = ""
             speed = 1.0
             speaker: str | None = None
+            male_speaker: str | None = None
+            female_speaker: str | None = None
             if "application/json" in ctype:
                 try:
                     data = json.loads(raw_body or "{}")
@@ -189,6 +402,10 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
                     speed = float(data.get("speed", 1.0))
                     raw_speaker = data.get("speaker") or data.get("voice")
                     speaker = str(raw_speaker).strip() if raw_speaker else None
+                    raw_male = data.get("male_speaker")
+                    male_speaker = str(raw_male).strip() if raw_male else None
+                    raw_female = data.get("female_speaker")
+                    female_speaker = str(raw_female).strip() if raw_female else None
                 except (json.JSONDecodeError, TypeError, ValueError):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Некорректный JSON"})
                     return
@@ -196,14 +413,19 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
                 form = parse_qs(raw_body)
                 text = form.get("text", [""])[0]
                 speaker = (form.get("speaker") or form.get("voice") or [None])[0]
-                try:
-                    speed = float(form.get("speed", ["1.0"])[0])
-                except ValueError:
-                    speed = 1.0
+                male_speaker = (form.get("male_speaker") or [None])[0]
+                female_speaker = (form.get("female_speaker") or [None])[0]
+                speed = _parse_float_param(form.get("speed", ["1.0"])[0], default=1.0)
             else:
                 text = raw_body
 
-            self._synthesize_response(text, speed, speaker=speaker)
+            self._synthesize_response(
+                text,
+                speed,
+                speaker=speaker,
+                male_speaker=male_speaker,
+                female_speaker=female_speaker,
+            )
 
         def log_message(self, format: str, *args: object) -> None:
             sys.stdout.write(f"[TTS] {self.address_string()} - {format % args}\n")
@@ -213,12 +435,14 @@ def make_handler(state: TTSServiceState) -> type[BaseHTTPRequestHandler]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Локальный HTTP TTS-сервер для Android / ПК (Silero v5.6 ONNX)")
+    parser = argparse.ArgumentParser(description="Локальный HTTP TTS/OCR-сервер для Android / ПК (Silero v5.6 ONNX)")
     parser.add_argument(
         "--speaker",
         default="eugene",
         help="Голос по умолчанию (eugene, aidar, xenia, baya, kseniya)",
     )
+    parser.add_argument("--male-speaker", default="eugene", help="Голос для мужских персонажей (по умолчанию eugene)")
+    parser.add_argument("--female-speaker", default="xenia", help="Голос для женских персонажей (по умолчанию xenia)")
     parser.add_argument("--silero-version", default="v5_6_ru", help="Версия модели silero-onnx")
     parser.add_argument(
         "--silero-model-dir",
@@ -236,13 +460,22 @@ def main() -> int:
         "--character-voices",
         type=Path,
         default=PROJECT_ROOT / "arknights_dict" / "character_voices.json",
-        help="JSON с привязкой имён персонажей к голосам Silero",
+        help="Дополнительный JSON с привязкой имён персонажей к голосам Silero",
     )
     parser.add_argument(
         "--auto-speaker",
         action="store_true",
-        help="Автоматически переключать голос по префиксу 'Имя: текст'",
+        help="Автоматически переключать мужской/женский голос по префиксу 'Имя: текст'",
     )
+    parser.add_argument(
+        "--enable-ocr",
+        action="store_true",
+        help="Предзагрузить PP-OCRv5 ONNX при старте для эндпоинта POST /ocr-tts",
+    )
+    parser.add_argument("--ocr-model-dir", type=Path, default=None, help="Каталог моделей PP-OCRv5 ONNX")
+    parser.add_argument("--ocr-min-confidence", type=float, default=0.60, help="Минимальная уверенность OCR (0..1)")
+    parser.add_argument("--ocr-pixel-diff", type=float, default=0.005, help="Порог изменения кадра OCR (0..1)")
+    parser.add_argument("--ocr-det-max-side", type=int, default=960, help="Макс. сторона детектора PP-OCRv5")
     parser.add_argument(
         "--default-speed",
         type=float,
@@ -277,6 +510,24 @@ def main() -> int:
         dict_dir=args.dict_dir,
         unknown_words_log=args.unknown_log,
     )
+    extra_voices = load_character_voices(args.character_voices)
+    known_names = all_known_character_names() | set(extra_voices.keys())
+
+    def _build_ocr_watcher() -> OCRWatcher:
+        watcher = OCRWatcher(
+            crop_box=parse_crop_box("0.0,0.05,1.0,1.0"),
+            engine="ppocr",
+            pixel_diff_threshold=args.ocr_pixel_diff,
+            min_confidence=args.ocr_min_confidence,
+            known_speakers=known_names,
+            ocr_model_dir=args.ocr_model_dir,
+            det_max_side=args.ocr_det_max_side,
+        )
+        # Прогреваем сессии ONNX сразу при создании, чтобы первый запрос не ждал загрузки.
+        watcher._ensure_ppocr()
+        return watcher
+
+    ocr_watcher = _build_ocr_watcher() if args.enable_ocr else None
     state = TTSServiceState(
         tts=tts,
         processor=processor,
@@ -284,12 +535,17 @@ def main() -> int:
         auto_speaker=args.auto_speaker,
         character_voices_path=args.character_voices,
         default_speed=args.default_speed,
+        male_speaker=args.male_speaker,
+        female_speaker=args.female_speaker,
+        ocr_watcher=ocr_watcher,
+        ocr_factory=_build_ocr_watcher,
     )
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     print(
         f"TTS-сервер (Silero {args.silero_version}) запущен на http://{args.host}:{args.port} "
-        f"(голос: {tts.default_speaker}, автоголос: {args.auto_speaker}, словарь: {len(processor.stress_dict)} форм)"
+        f"(по умолчанию: {tts.default_speaker}, М: {state.male_speaker}, Ж: {state.female_speaker}, "
+        f"автоголос: {args.auto_speaker}, OCR: {args.enable_ocr}, словарь: {len(processor.stress_dict)} форм)"
     )
     try:
         server.serve_forever()

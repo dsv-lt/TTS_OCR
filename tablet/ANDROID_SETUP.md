@@ -230,14 +230,50 @@ python3 -m unittest discover -s tests
 
 ---
 
-## Шаг 6. Озвучка текста с экрана (YouTube / игра)
+## Шаг 6. Автоматическая озвучка YouTube / сюжета с экрана (без TalkBack)
 
-- **Вшитый текст на экране (OCR):**
-  1. Откройте **Настройки Android → Специальные возможности → Озвучивание при нажатии** (*Select to Speak*).
-  2. Включите плавающую кнопку и переключатель **«Чтение текста на изображениях»** (OCR).
-  3. На паузе обведите нужный блок текста — он очистится от артефактов OCR (`Cарказ` → `Сарк+аз`, переносы, типографские апострофы `Kal’tsit`) и озвучится через Termux.
-- **Субтитры (`CC`):**
-  - В браузере Android можно использовать расширения озвучки субтитров через системный Android TTS.
+Чтобы не пользоваться встроенным TalkBack / Select-to-Speak и не нажимать кнопки вручную на каждой фразе, в проекте есть фоновый OCR-наблюдатель [`tablet/ocr_watcher.py`](ocr_watcher.py). Он сам снимает экран в фоне через **Shizuku (`rish`)**, распознаёт кириллицу в заданной области с помощью **Tesseract (`rus+eng`)** и озвучивает новые реплики напрямую через `http://127.0.0.1:5000/tts` и `play-audio` — **TalkBack и TTS Server 0.9 при этом вообще не нужны**.
+
+> **Важно:** для захвата кадра через `screencap` экран с открытым видео YouTube должен оставаться включённым.
+
+1. **Установите OCR-пакеты в Termux (одной командой, без компиляции):**
+   ```bash
+   cd ~/TTS_OCR
+   bash tablet/setup_ocr_termux.sh
+   ```
+   Скрипт поставит `tesseract`, `python-pillow`, `play-audio` и скачает быстрые модели `rus.traineddata` / `eng.traineddata` (`tessdata_fast`).
+
+2. **Настройте Shizuku (без root):**
+   - Установите **Shizuku** (`https://github.com/RikkaApps/Shizuku/releases`) и запустите его через **Настройки разработчика → Отладка по Wi-Fi** (*Wireless Debugging*).
+   - Внутри Shizuku откройте **«Use Shizuku in terminal apps»** и экспортируйте два файла: `rish` и `rish_shizuku.dex` (обычно в `Download`).
+   - Скопируйте их строго во внутреннюю домашнюю папку Termux `~/` *(на Android 14+ `.dex` не запускается из `/sdcard/`)* и проверьте права:
+     ```bash
+     cp ~/storage/downloads/rish ~/
+     cp ~/storage/downloads/rish_shizuku.dex ~/
+     chmod +x ~/rish
+     ~/rish -c "whoami"
+     ```
+     Ожидаемый вывод: `shell`.
+
+3. **Откалибруйте область текста на паузе YouTube:**
+   - Убедитесь, что в первой сессии Termux запущен TTS-сервер (`./tablet/start_termux.sh eugene`).
+   - Откройте видео в YouTube на весь экран, поставьте паузу на любой реплике и во второй сессии Termux выполните:
+     ```bash
+     cd ~/TTS_OCR
+     python3 tablet/ocr_watcher.py --calibrate --crop 0.08,0.70,0.92,0.97
+     ```
+   - Откройте сохранённые снимки `/sdcard/Download/ocr_crop_raw.png` (что именно вырезалось) и `ocr_crop_preprocessed.png` (очищенный от тёмного фона белый текст) и при необходимости подправьте доли `x1,y1,x2,y2`.
+
+4. **Запустите автоматическую озвучку:**
+   ```bash
+   cd ~/TTS_OCR
+   ./tablet/start_ocr.sh --crop 0.08,0.70,0.92,0.97 --speed 1.25
+   ```
+   Полезные режимы:
+   - `--playback queue` *(по умолчанию)* — дочитывает текущую реплику и сразу читает следующую из очереди;
+   - `--playback interrupt` — мгновенно прерывает предыдущую реплику, если на экране появилась новая;
+   - `--speaker-crop x1,y1,x2,y2` — отдельная область имени персонажа над диалогом (в паре с `--auto-speaker` на TTS-сервере);
+   - `--text-threshold 165` — порог яркости белого текста (повышайте до `180–200`, если пробивается яркий фон, или снижайте до `140`, если шрифт тусклый; для тёмного текста на светлом фоне добавьте `--light-bg`).
 
 ---
 
@@ -277,4 +313,6 @@ python3 arknights_dict/review_unknown.py --ignore "Второстепенное"
 | `No model bundle found for 'v5_6_ru'` | Выполните `silero-onnx models download v5_6_ru` при включённом интернете. |
 | `Connection refused` на `127.0.0.1:5000` | Сервер в Termux не запущен или выгружен системой. Запустите `./tablet/start_termux.sh eugene` и проверьте настройки батареи (Шаг 5). |
 | Вспышка `NoSuchMethodException: onLoadData` в TTS Server | Особенность сборки `0.9_202307261647`: нажмите **OK**, на работу плагина не влияет. |
+| `Permission denied` / ошибка `dex` при запуске `~/rish` на Android 14+ | Файлы `rish` и `rish_shizuku.dex` должны лежать внутри Termux (`~/`), а не в `/sdcard/`, и иметь права `chmod +x ~/rish`. Перед запуском убедитесь, что служба Shizuku запущена. |
+| `ocr_watcher.py` не видит текст или читает фоновый мусор | Сделайте калибровку на паузе видео (`python3 tablet/ocr_watcher.py --calibrate`), откройте `/sdcard/Download/ocr_crop_raw.png` и `ocr_crop_preprocessed.png`, сузьте `--crop` и подберите `--text-threshold` (обычно `150–190`). |
 | Конфликт подписи при установке Termux APK | Ставьте все APK Termux только с GitHub (`termux/termux-app`); при переходе с F-Droid/Google Play предварительно удалите старый Termux. |

@@ -20,8 +20,10 @@
    - 5 студийных русских голосов (`48 кГц`): `eugene`, `aidar`, `xenia`, `baya`, `kseniya`.
    - Встроенный в Silero v5.6 расстановщик ударений и омографов для обычных слов при полном приоритете явных `+`-ударений из словаря Arknights.
    - Плавная регулировка скорости речи через SSML `<prosody rate="...">` и паузы между предложениями.
-3. **Интеграция с Android (`tablet/tts_server_plugin.js`):**
-   - Плагин для **TTS Server 0.9** (Rhino JS + `EditorJS`), позволяющий озвучивать текст с экрана («Озвучивание при нажатии» / OCR на YouTube), браузер и читалки любым из 5 голосов Silero.
+3. **Автономная озвучка с экрана Android без TalkBack (`tablet/ocr_watcher.py`):**
+   - Фоновый захват экрана через **Shizuku (`rish`)**, отсечение тёмного фона видео, распознавание кириллицы через **Tesseract (`rus+eng`)**, дедупликация цельных реплик и прямое воспроизведение через `play-audio` / `mpv` (с режимами `queue` и `interrupt`, а также калибровкой `--calibrate`).
+4. **Интеграция с Android System TTS (`tablet/tts_server_plugin.js`):**
+   - Плагин для **TTS Server 0.9** (Rhino JS + `EditorJS`), позволяющий при желании подключить локальный Silero как системный синтезатор Android (браузеры, читалки).
 
 ---
 
@@ -35,9 +37,12 @@
 | [`tablet/setup_termux.sh`](tablet/setup_termux.sh) | Однокомандный установщик и обновитель зависимостей + `v5_6_ru` в Termux |
 | [`tablet/start_termux.sh`](tablet/start_termux.sh) | Скрипт запуска в Termux с `termux-wake-lock` |
 | [`tablet/tts_server_plugin.js`](tablet/tts_server_plugin.js) | Плагин для Android **TTS Server 0.9** |
+| [`tablet/ocr_watcher.py`](tablet/ocr_watcher.py) | Автономный экранный OCR-наблюдатель (`Shizuku rish` + `Tesseract` + `play-audio` / `mpv`) без TalkBack |
+| [`tablet/setup_ocr_termux.sh`](tablet/setup_ocr_termux.sh) | Установщик `tesseract`, `rus/eng.traineddata`, `python-pillow` и `play-audio` в Termux |
+| [`tablet/start_ocr.sh`](tablet/start_ocr.sh) | Скрипт запуска фоновой OCR-озвучки в Termux |
 | [`tablet/ANDROID_SETUP.md`](tablet/ANDROID_SETUP.md) | Пошаговая инструкция установки и настройки на Android (Termux) |
 | [`PC_INTEL_AMD.md`](PC_INTEL_AMD.md) | Инструкция запуска на ПК с Intel / AMD (Windows / Linux, CPU) |
-| [`tests/`](tests/test_text_processor.py) | Модульные тесты словаря, обёртки Silero и HTTP-сервера |
+| [`tests/`](tests/test_text_processor.py) | Модульные тесты словаря, обёртки Silero, HTTP-сервера и `ocr_watcher.py` |
 
 ---
 

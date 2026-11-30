@@ -235,6 +235,25 @@ class TestOCRWatcher(unittest.TestCase):
         self.assertEqual([ln.text for ln in kept], ["Глава 14", "Кальцит", "Мы выдвигаемся в Каздель."])
         self.assertEqual(assemble_dialogue(kept, known_speakers=speakers), "Кальцит: Глава 14 Мы выдвигаемся в Каздель.")
 
+        # Неизвестное имя на узкой плашке над широкой строкой диалога выделяется по геометрии,
+        # а две примерно равные строки предложения не разбиваются на спикера.
+        unknown_lines = [
+            OCRLine("Таинственный Гость", 0.98, (40, 200, 180, 224)),
+            OCRLine("Мы должны уходить отсюда прямо сейчас.", 0.96, (40, 236, 520, 266)),
+        ]
+        self.assertEqual(
+            assemble_dialogue(unknown_lines, known_speakers=speakers),
+            "Таинственный Гость: Мы должны уходить отсюда прямо сейчас.",
+        )
+        equal_lines = [
+            OCRLine("Первая длинная строка", 0.98, (40, 200, 400, 224)),
+            OCRLine("вторая часть этой же фразы.", 0.96, (40, 236, 420, 266)),
+        ]
+        self.assertEqual(
+            assemble_dialogue(equal_lines, known_speakers=speakers),
+            "Первая длинная строка вторая часть этой же фразы.",
+        )
+
         # Проверка SHA-256 верификации файлов моделей.
         import hashlib
 

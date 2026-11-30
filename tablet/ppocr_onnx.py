@@ -373,7 +373,7 @@ class PPOCRv5Onnx:
         model_dir: str | Path | None = None,
         *,
         auto_download: bool = True,
-        max_side: int = 640,
+        max_side: int = 512,
         det_thresh: float = 0.30,
         box_thresh: float = 0.55,
         rec_height: int = 48,
@@ -404,7 +404,7 @@ class PPOCRv5Onnx:
                     f"Не найдены модели PP-OCRv5 в {self.model_dir}. Запустите: python3 tablet/ppocr_onnx.py --download"
                 )
             sess_opts = ort.SessionOptions()
-            sess_opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 2))
+            sess_opts.intra_op_num_threads = 2
             sess_opts.log_severity_level = 3
             self.det_session = ort.InferenceSession(str(det_path), sess_opts, providers=["CPUExecutionProvider"])
             self.rec_session = ort.InferenceSession(str(rec_path), sess_opts, providers=["CPUExecutionProvider"])
@@ -455,7 +455,7 @@ class PPOCRv5Onnx:
         crop_w, crop_h = rgb_crop.size
         target_h = self.rec_height
         target_w = max(16, min(self.max_rec_width, int(round(crop_w * (target_h / float(max(1, crop_h)))))))
-        resized = rgb_crop.resize((target_w, target_h), Image.Resampling.BICUBIC)
+        resized = rgb_crop.resize((target_w, target_h), Image.Resampling.BILINEAR)
         arr = np.asarray(resized, dtype=np.float32)
         bgr = arr[:, :, ::-1]
         norm = (bgr / 255.0 - 0.5) / 0.5

@@ -38,7 +38,7 @@ SERVER_ARGS=(
   --speaker "${SPEAKER}"
   --auto-speaker
   --enable-ocr
-  --ocr-det-max-side 640
+  --ocr-det-max-side 512
   --sentence-pause 0.06
   --lower-memory
   --dict-dir arknights_dict

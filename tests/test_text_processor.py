@@ -21,7 +21,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from arknights_dict.build_dict import build_stress_dictionary  # noqa: E402
-from arknights_dict.character_genders import get_character_gender  # noqa: E402
+from arknights_dict.character_genders import get_character_gender, infer_gender_from_speech  # noqa: E402
 from arknights_dict.review_unknown import main as review_unknown_main  # noqa: E402
 from arknights_dict.text_processor import (  # noqa: E402
     ArknightsTextProcessor,
@@ -626,6 +626,56 @@ class TestArknightsSileroTTS(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_extended_arknights_roster_roles_and_speech_gender(self) -> None:
+        expected = {
+            "Ято": "female",
+            "Кеобе": "female",
+            "Гавиал": "female",
+            "Фумизуки": "female",
+            "Крысиный Король": "male",
+            "Эмперор": "male",
+            "Айрин": "female",
+            "Фиамметта": "female",
+            "Эблаана": "female",
+            "Тифон": "female",
+            "Байсон": "male",
+            "Чарни": "male",
+            "Ванцин": "male",
+            "Миша": "female",
+            "Урсусский солдат": "male",
+            "Боец Реюниона": "male",
+            "Заражённая девушка": "female",
+            "Раненая оперативница": "female",
+            "Викторианская дворянка": "female",
+        }
+        for name, exp_gender in expected.items():
+            self.assertEqual(get_character_gender(name), exp_gender, msg=f"name={name}")
+
+        self.assertEqual(infer_gender_from_speech("Я пришла сюда ради правды."), "female")
+        self.assertEqual(infer_gender_from_speech("Я готов выполнить приказ."), "male")
+        self.assertIsNone(infer_gender_from_speech("Мы продолжаем движение."))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            unknown_spk_log = Path(tmp) / "unknown_speakers.txt"
+            mock_engine = _MockSileroEngine()
+            silero = SileroOnnxTTS(speaker="eugene", engine=mock_engine)
+            proc = ArknightsTextProcessor(self.dict_dir)
+            state = TTSServiceState(
+                tts=silero,
+                processor=proc,
+                cache_size=4,
+                auto_speaker=True,
+                male_speaker="aidar",
+                female_speaker="baya",
+                unknown_speakers_log=unknown_spk_log,
+            )
+            _, spk1 = state.synthesize_cached_with_meta("НеизвестнаяГероиня: Я пришла помочь отряду.")
+            self.assertEqual(spk1, "baya")
+            # Следующая реплика без 1-го лица всё равно использует женский голос из кэша сессии.
+            _, spk2 = state.synthesize_cached_with_meta("НеизвестнаяГероиня: Идём через северный сектор.")
+            self.assertEqual(spk2, "baya")
+            self.assertEqual(unknown_spk_log.read_text(encoding="utf-8").splitlines(), ["НеизвестнаяГероиня"])
 
 
 if __name__ == "__main__":

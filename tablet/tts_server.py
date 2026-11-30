@@ -11,6 +11,7 @@ import json
 import re
 import sys
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,7 +23,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from arknights_dict.character_genders import all_known_character_names, match_character_name  # noqa: E402
+from arknights_dict.character_genders import (  # noqa: E402
+    all_known_character_names,
+    infer_gender_from_speech,
+    match_character_name,
+)
 from arknights_dict.text_processor import ArknightsTextProcessor  # noqa: E402
 from tablet.silero_tts import SileroOnnxTTS, split_sentences  # noqa: E402
 
@@ -100,6 +105,7 @@ class TTSServiceState:
         self.api_token = api_token.strip() if api_token and api_token.strip() else None
         self.unknown_speakers_log = unknown_speakers_log
         self._unknown_speakers_seen: set[str] = self._load_unknown_speakers_seen()
+        self._session_speaker_genders: dict[str, str] = {}
         self._cache: OrderedDict[tuple[str, float, str], bytes] = OrderedDict()
         self.lock = threading.Lock()
         self.ocr_lock = threading.Lock()
@@ -138,8 +144,20 @@ class TTSServiceState:
             with self.ocr_lock:
                 if self.ocr_watcher is not None:
                     self.ocr_watcher.known_speakers = known
+            self._session_speaker_genders.clear()
             self._cache.clear()
             return len(self.processor.stress_dict)
+
+    def _voice_for_gender(
+        self,
+        gender: str,
+        *,
+        male_speaker: str | None = None,
+        female_speaker: str | None = None,
+    ) -> str:
+        if gender == "male":
+            return male_speaker.strip() if male_speaker and male_speaker.strip() else self.male_speaker
+        return female_speaker.strip() if female_speaker and female_speaker.strip() else self.female_speaker
 
     def resolve_dialogue_speaker_info(
         self,
@@ -166,18 +184,27 @@ class TTSServiceState:
         if not body or body.startswith("//"):
             return text, explicit_speaker, "", None
 
-        matched = match_character_name(raw_name, fuzzy=True)
+        matched = match_character_name(raw_name, fuzzy=True, allow_adj_heuristic=True)
         if matched is not None:
             _, gender = matched
-            if gender == "male":
-                chosen = male_speaker.strip() if male_speaker and male_speaker.strip() else self.male_speaker
-                return body, chosen, raw_name, "male"
-            chosen = female_speaker.strip() if female_speaker and female_speaker.strip() else self.female_speaker
-            return body, chosen, raw_name, "female"
+            chosen = self._voice_for_gender(gender, male_speaker=male_speaker, female_speaker=female_speaker)
+            return body, chosen, raw_name, gender
 
         mapped = self.character_voices.get(raw_name.lower())
         if mapped:
             return body, mapped, raw_name, "custom"
+
+        session_gender = self._session_speaker_genders.get(raw_name.lower())
+        if session_gender in {"male", "female"}:
+            chosen = self._voice_for_gender(session_gender, male_speaker=male_speaker, female_speaker=female_speaker)
+            return body, chosen, raw_name, f"{session_gender}-session"
+
+        inferred = infer_gender_from_speech(body)
+        if inferred in {"male", "female"}:
+            self._session_speaker_genders[raw_name.lower()] = inferred
+            self._record_unknown_speaker(raw_name)
+            chosen = self._voice_for_gender(inferred, male_speaker=male_speaker, female_speaker=female_speaker)
+            return body, chosen, raw_name, f"{inferred}-speech"
 
         self._record_unknown_speaker(raw_name)
         return text, explicit_speaker, raw_name, None
@@ -223,7 +250,11 @@ class TTSServiceState:
             self._cache.move_to_end(cache_key)
             return self._cache[cache_key], active_speaker
 
+        t_synth = time.monotonic()
         wav_bytes = self.tts.synthesize_wav_bytes(prepared, speed=effective_speed, speaker=active_speaker)
+        synth_ms = (time.monotonic() - t_synth) * 1000.0
+        sys.stdout.write(f"[TTS] ms={synth_ms:.1f} speaker='{active_speaker}' chars={len(prepared)}\n")
+        sys.stdout.flush()
         if self.cache_size > 0:
             self._cache[cache_key] = wav_bytes
             while len(self._cache) > self.cache_size:
@@ -291,6 +322,7 @@ class TTSServiceState:
         reset: bool = False,
     ) -> dict[str, Any] | None:
         """Распознаёт кадр экрана, подбирает голос по полу и возвращает разбитые предложения."""
+        t0 = time.monotonic()
         rgb_frame = _open_rgb_image(image_bytes)
 
         with self.ocr_lock:
@@ -313,10 +345,11 @@ class TTSServiceState:
             )
             active_speaker = self.tts.resolve_speaker(routed_speaker)
 
+        ocr_ms = (time.monotonic() - t0) * 1000.0
         sentences = split_sentences(clean_text, max_len=180) or [clean_text]
         preview = clean_text.replace("\n", " ")[:80]
         sys.stdout.write(
-            f"[OCR] character='{detected_name or '-'}' gender='{detected_gender or '-'}' "
+            f"[OCR] ms={ocr_ms:.1f} character='{detected_name or '-'}' gender='{detected_gender or '-'}' "
             f"voice='{active_speaker}' sentences={len(sentences)} text='{preview}'\n"
         )
         sys.stdout.flush()
@@ -707,7 +740,7 @@ def main() -> int:
     parser.add_argument("--ocr-model-dir", type=Path, default=None, help="Каталог моделей PP-OCRv5 ONNX")
     parser.add_argument("--ocr-min-confidence", type=float, default=0.60, help="Минимальная уверенность OCR (0..1)")
     parser.add_argument("--ocr-pixel-diff", type=float, default=0.005, help="Порог изменения кадра OCR (0..1)")
-    parser.add_argument("--ocr-det-max-side", type=int, default=640, help="Макс. сторона детектора PP-OCRv5")
+    parser.add_argument("--ocr-det-max-side", type=int, default=512, help="Макс. сторона детектора PP-OCRv5")
     parser.add_argument(
         "--default-speed",
         type=float,

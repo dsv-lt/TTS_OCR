@@ -225,13 +225,16 @@ def assemble_dialogue(lines: list[OCRLine], known_speakers: set[str] | None = No
     """Объединяет отфильтрованные строки в текст, выделяя имя персонажа для --auto-speaker."""
     if not lines:
         return ""
-    texts = [clean_ocr_text(line.text) for line in lines if clean_ocr_text(line.text)]
-    if not texts:
+    pairs = [(clean_ocr_text(line.text), line.box) for line in lines]
+    pairs = [(txt, box) for txt, box in pairs if txt]
+    if not pairs:
         return ""
 
-    if len(texts) >= 2:
+    texts = [txt for txt, _ in pairs]
+    if len(pairs) >= 2:
         known = known_speakers or set()
-        for idx in range(len(texts) - 1):
+        # Проход 1: поиск известного имени или роли NPC.
+        for idx in range(len(pairs) - 1):
             raw_line = texts[idx].strip()
             if raw_line.endswith((".", "!", "?", ",")):
                 continue
@@ -244,6 +247,34 @@ def assemble_dialogue(lines: list[OCRLine], known_speakers: set[str] | None = No
                 rest = " ".join(body_parts).strip()
                 if rest:
                     return f"{candidate}: {rest}"
+
+        # Проход 2: геометрическая эвристика для неизвестного имени (короткая плашка над широкой строкой реплики).
+        for idx in range(len(pairs) - 1):
+            raw_line = texts[idx].strip()
+            if raw_line.endswith((".", "!", "?", ",", ";", "…")):
+                continue
+            candidate = raw_line.strip(" :;-–—")
+            if not (2 <= len(candidate) <= 26) or len(candidate.split()) > 3:
+                continue
+            if any(ch.isdigit() for ch in candidate) or any(ch in candidate for ch in '«»"“”'):
+                continue
+            if not candidate[0].isupper():
+                continue
+
+            bx1, by1, bx2, by2 = pairs[idx][1]
+            nx1, ny1, nx2, ny2 = pairs[idx + 1][1]
+            cand_h = max(1, by2 - by1)
+            cand_w = max(1, bx2 - bx1)
+            next_w = max(1, nx2 - nx1)
+            if not (by1 < ny1 and by2 <= ny1 + cand_h * 0.85 and cand_w <= next_w * 0.58):
+                continue
+
+            body_parts = texts[:idx] + texts[idx + 1 :]
+            rest = " ".join(body_parts).strip()
+            if len(rest) >= len(candidate) + 10 and (
+                len(rest.split()) >= 3 or rest.endswith((".", "!", "?", "…"))
+            ):
+                return f"{candidate}: {rest}"
     return " ".join(texts)
 
 
@@ -487,7 +518,7 @@ class OCRWatcher:
         lang: str = "rus+eng",
         psm: int = 6,
         ocr_model_dir: str | Path | None = None,
-        det_max_side: int = 640,
+        det_max_side: int = 512,
     ) -> None:
         if engine not in {"ppocr", "tesseract"}:
             raise ValueError(f"Неизвестный OCR-движок: '{engine}'")
@@ -695,8 +726,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--det-max-side",
         type=int,
-        default=640,
-        help="Максимальная сторона кадра для детектора PP-OCRv5 (по умолчанию 640)",
+        default=512,
+        help="Максимальная сторона кадра для детектора PP-OCRv5 (по умолчанию 512)",
     )
     parser.add_argument(
         "--min-confidence",

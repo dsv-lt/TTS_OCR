@@ -21,6 +21,12 @@ __pycache__/
 
 # Runtime logs and secrets
 unknown_words.txt
+unknown_speakers.txt
+server.log
+server.log.*
+.server.pid
+.server.lock
+arknights_dict/wiki_candidates.txt
 .env
 .DS_Store
 

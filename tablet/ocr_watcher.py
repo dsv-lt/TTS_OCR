@@ -24,6 +24,8 @@ import urllib.request
 import numpy as np
 from PIL import Image, ImageDraw
 
+Image.MAX_IMAGE_PIXELS = 16_000_000
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -255,9 +257,15 @@ def assemble_dialogue(lines: list[OCRLine], known_speakers: set[str] | None = No
             candidate = raw_line.strip(" :;-–—")
             if not candidate or len(candidate) > 32 or len(candidate.split()) > 3:
                 continue
+            bx1, by1, bx2, by2 = pairs[idx][1]
+            nx1, ny1, nx2, ny2 = pairs[idx + 1][1]
+            cand_h = max(1, by2 - by1)
+            if not (by1 < ny1 and by2 <= ny1 + cand_h * 1.2):
+                continue
             is_known = candidate.lower() in known or get_character_gender(candidate, fuzzy=True) is not None
             if is_known:
-                body_parts = texts[:idx] + texts[idx + 1 :]
+                near_above = [texts[j] for j in range(idx) if pairs[j][1][3] >= by1 - cand_h * 1.8]
+                body_parts = near_above + texts[idx + 1 :]
                 rest = " ".join(body_parts).strip()
                 if rest:
                     return f"{candidate}: {rest}"
@@ -283,7 +291,8 @@ def assemble_dialogue(lines: list[OCRLine], known_speakers: set[str] | None = No
             if not (by1 < ny1 and by2 <= ny1 + cand_h * 0.85 and cand_w <= next_w * 0.58):
                 continue
 
-            body_parts = texts[:idx] + texts[idx + 1 :]
+            near_above = [texts[j] for j in range(idx) if pairs[j][1][3] >= by1 - cand_h * 1.8]
+            body_parts = near_above + texts[idx + 1 :]
             rest = " ".join(body_parts).strip()
             if len(rest) >= len(candidate) + 10 and (
                 len(rest.split()) >= 3 or rest.endswith((".", "!", "?", "…"))
@@ -306,6 +315,9 @@ def is_duplicate_text(prev_text: str, curr_text: str, similarity_threshold: floa
         return False
     if norm_prev == norm_curr:
         return True
+    # Если фраза допечаталась (анимация typewriter), не считаем её дублем.
+    if norm_curr.startswith(norm_prev) and len(norm_curr) - len(norm_prev) >= 5:
+        return False
     ratio = SequenceMatcher(None, norm_prev, norm_curr).ratio()
     return ratio >= similarity_threshold
 
@@ -376,6 +388,7 @@ def request_tts_wav(
     *,
     speed: float = 1.0,
     speaker: str | None = None,
+    api_token: str | None = None,
     timeout_sec: float = 15.0,
 ) -> bytes:
     """Отправляет текст на локальный HTTP TTS-сервер и возвращает WAV-байты."""
@@ -383,10 +396,13 @@ def request_tts_wav(
     if speaker:
         payload["speaker"] = speaker
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8", "Accept": "audio/wav"}
+    if api_token and api_token.strip():
+        headers["X-API-Token"] = api_token.strip()
     req = urllib.request.Request(
         server_url,
         data=body,
-        headers={"Content-Type": "application/json; charset=utf-8", "Accept": "audio/wav"},
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
@@ -402,6 +418,7 @@ class TTSAudioWorker:
         server_url: str = "http://127.0.0.1:5000/tts",
         speed: float = 1.0,
         speaker: str | None = None,
+        api_token: str | None = None,
         playback_mode: str = "queue",
         max_queue: int = 2,
         player_cmd: list[str] | None = None,
@@ -413,11 +430,18 @@ class TTSAudioWorker:
         self.server_url = server_url
         self.speed = float(speed)
         self.speaker = speaker
+        self.api_token = api_token.strip() if api_token and api_token.strip() else None
         self.playback_mode = playback_mode
         self.max_queue = max(1, int(max_queue))
         self._player_cmd = player_cmd
         self._fetch_tts = fetch_tts or (
-            lambda txt: request_tts_wav(self.server_url, txt, speed=self.speed, speaker=self.speaker)
+            lambda txt: request_tts_wav(
+                self.server_url,
+                txt,
+                speed=self.speed,
+                speaker=self.speaker,
+                api_token=self.api_token,
+            )
         )
         self._play_wav_override = play_wav
 
@@ -426,27 +450,44 @@ class TTSAudioWorker:
         self._stop = False
         self._interrupt_seq = 0
         self._current_proc: subprocess.Popen[bytes] | None = None
+        self._active_tmp_path: Path | None = None
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _stop_proc(proc: subprocess.Popen[bytes] | None) -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        except OSError:
+            pass
 
     def submit(self, text: str) -> None:
         """Добавляет новую фразу на озвучку согласно выбранному режиму воспроизведения."""
         if not text.strip():
             return
+        proc_to_stop: subprocess.Popen[bytes] | None = None
         with self._cond:
             if self._stop:
                 return
             if self.playback_mode == "interrupt":
                 self._queue.clear()
                 self._interrupt_seq += 1
-                proc = self._current_proc
-                if proc is not None and proc.poll() is None:
-                    proc.terminate()
+                proc_to_stop = self._current_proc
             else:
                 while len(self._queue) >= self.max_queue:
                     self._queue.popleft()
             self._queue.append(text)
             self._cond.notify_all()
+        self._stop_proc(proc_to_stop)
 
     def _play_file_default(self, wav_path: Path) -> None:
         cmd = list(self._player_cmd or find_audio_player()) + [str(wav_path)]
@@ -483,6 +524,8 @@ class TTSAudioWorker:
 
             fd, tmp_name = tempfile.mkstemp(prefix="ocr_tts_", suffix=".wav")
             tmp_path = Path(tmp_name)
+            with self._cond:
+                self._active_tmp_path = tmp_path
             try:
                 os.write(fd, wav_bytes)
                 os.close(fd)
@@ -494,6 +537,9 @@ class TTSAudioWorker:
                 sys.stderr.write(f"[OCR] Ошибка воспроизведения WAV: {exc}\n")
                 sys.stderr.flush()
             finally:
+                with self._cond:
+                    if self._active_tmp_path == tmp_path:
+                        self._active_tmp_path = None
                 try:
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
@@ -505,10 +551,15 @@ class TTSAudioWorker:
             self._stop = True
             self._queue.clear()
             proc = self._current_proc
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
+            tmp_path = self._active_tmp_path
             self._cond.notify_all()
+        self._stop_proc(proc)
         self._thread.join(timeout=timeout_sec)
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class OCRWatcher:
@@ -608,12 +659,16 @@ class OCRWatcher:
             score = compute_change_score(self._prev_preview, preview, size=(160, 90))
             if self._prev_preview is not None and score < self.pixel_diff_threshold:
                 return None
-            self._prev_preview = preview
 
             raw_lines = self._ensure_ppocr()(cropped_body.convert("RGB"))
             kept_lines = filter_ui_lines(raw_lines, min_confidence=self.min_confidence, frame_size=cropped_body.size)
             phrase = clean_ocr_text(assemble_dialogue(kept_lines, known_speakers=self.known_speakers))
-            if len(normalize_for_compare(phrase)) < self.min_chars:
+            norm_len = len(normalize_for_compare(phrase))
+            if 0 < norm_len < self.min_chars:
+                # Не фиксируем неполный fade-in кадр, чтобы следующий кадр с полным текстом не был пропущен.
+                return None
+            self._prev_preview = preview
+            if norm_len < self.min_chars:
                 return None
             if is_duplicate_text(self._last_spoken_body, phrase, self.dedup_similarity):
                 return None
@@ -628,10 +683,13 @@ class OCRWatcher:
         score = compute_change_score(self._prev_preview, prep_body, size=(160, 48))
         if self._prev_preview is not None and score < self.pixel_diff_threshold:
             return None
-        self._prev_preview = prep_body
 
         body = clean_ocr_text(self._ocr_fn(prep_body))
-        if len(normalize_for_compare(body)) < self.min_chars:
+        norm_len = len(normalize_for_compare(body))
+        if 0 < norm_len < self.min_chars:
+            return None
+        self._prev_preview = prep_body
+        if norm_len < self.min_chars:
             return None
         if is_duplicate_text(self._last_spoken_body, body, self.dedup_similarity):
             return None
@@ -708,6 +766,7 @@ def _run_calibrate(args: argparse.Namespace, watcher: OCRWatcher) -> int:
             full_text,
             speed=args.speed,
             speaker=args.speaker or None,
+            api_token=args.api_token or None,
         )
         fd, tmp_name = tempfile.mkstemp(prefix="ocr_cal_", suffix=".wav")
         tmp_path = Path(tmp_name)
@@ -800,6 +859,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--max-queue", type=int, default=2, help="Максимум ожидающих фраз в режиме queue")
     parser.add_argument("--server-url", default="http://127.0.0.1:5000/tts", help="URL эндпоинта /tts")
+    parser.add_argument(
+        "--api-token",
+        default=os.environ.get("TTS_API_TOKEN", ""),
+        help="Необязательный X-API-Token для защищённого сервера",
+    )
     parser.add_argument("--speaker", default="", help="Принудительный голос Silero (пусто — голос сервера)")
     parser.add_argument("--speed", type=float, default=1.0, help="Множитель скорости речи (по умолчанию 1.0)")
     parser.add_argument("--rish-path", default="", help="Явный путь к бинарнику Shizuku rish")
@@ -849,6 +913,7 @@ def main(argv: list[str] | None = None) -> int:
         server_url=args.server_url,
         speed=args.speed,
         speaker=args.speaker or None,
+        api_token=args.api_token or None,
         playback_mode=args.playback,
         max_queue=args.max_queue,
         player_cmd=player_cmd,

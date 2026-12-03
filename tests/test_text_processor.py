@@ -44,6 +44,7 @@ COMMON_RU_HOMONYMS = {
     "год", "час", "дом", "путь", "свет", "тьма", "жизнь", "смерть", "сила",
     "кровь", "огонь", "вода", "земля", "небо", "город", "война", "враг",
     "друг", "бой", "меч", "щит", "царь", "король", "суд", "закон", "сон",
+    "сами", "си", "шу", "лаб",
 }
 
 
@@ -683,6 +684,135 @@ class TestArknightsSileroTTS(unittest.TestCase):
             _, spk2 = state.synthesize_cached_with_meta("НеизвестнаяГероиня: Идём через северный сектор.")
             self.assertEqual(spk2, "baya")
             self.assertEqual(unknown_spk_log.read_text(encoding="utf-8").splitlines(), ["НеизвестнаяГероиня"])
+
+    def test_v103_security_routing_dict_and_ssml_regressions(self) -> None:
+        proc = ArknightsTextProcessor(self.dict_dir)
+        # Проверка отсутствия омонимов, исправлений Мон3тра, Позёмки и Пилопсиса.
+        self.assertEqual(proc.process("Мы сами всё видели."), "Мы сами всё видели.")
+        self.assertIn("М+онстр", proc.process("Мон3тр готов к бою."))
+        self.assertIn("Поз+ёмки", proc.process("Отряд Поземки выдвинулся."))
+        self.assertIn("Птил+опсиса", proc.process("Отчёт Пилопсиса принят."))
+
+        # Регулярные прилагательные не должны попадать в unknown_words.txt.
+        with tempfile.TemporaryDirectory() as tmp:
+            unk_log = Path(tmp) / "unknown_words.txt"
+            proc_log = ArknightsTextProcessor(self.dict_dir, unknown_words_log=unk_log)
+            proc_log.process("Начало Урсусский отряд и Викторианский флот.")
+            self.assertFalse(unk_log.exists())
+
+        # Исправленный пол женских персонажей.
+        for female_name in ("lutonada", "spuria", "серфер", "мортис"):
+            self.assertEqual(get_character_gender(female_name), "female", msg=female_name)
+
+        # Очистка XML control chars в SSML и разбивка сверхдлинных слов без пробелов.
+        mock_engine = _MockSileroEngine()
+        silero = SileroOnnxTTS(speaker="eugene", engine=mock_engine)
+        silero.synthesize_wav_bytes("Проверка\x00\x07\x1fтекста", speed=1.3)
+        self.assertNotIn("\x00", mock_engine.calls[0][0])
+        self.assertNotIn("\x07", mock_engine.calls[0][0])
+        self.assertNotIn("\x1f", mock_engine.calls[0][0])
+        long_word = "а" * 500
+        silero.synthesize_wav_bytes(long_word, speed=1.0)
+        self.assertTrue(all(len(c[0]) <= 240 for c in mock_engine.calls[1:]))
+
+        # Приоритет character_voices.json и защита от двойного отрезания двоеточия.
+        mock_http_engine = _MockSileroEngine()
+        silero_http = SileroOnnxTTS(speaker="eugene", engine=mock_http_engine)
+        state = TTSServiceState(
+            tts=silero_http,
+            processor=proc,
+            cache_size=4,
+            auto_speaker=True,
+            character_voices_path=self.dict_dir / "character_voices.json",
+            api_token="secret123",
+        )
+        _, spk_amiya = state.synthesize_cached_with_meta("Амия: Привет!")
+        self.assertEqual(spk_amiya, "baya")
+        _, spk_sa = state.synthesize_cached_with_meta("Сильверэш: Привет!")
+        self.assertEqual(spk_sa, "aidar")
+        _, spk_w = state.synthesize_cached_with_meta("W: Привет!")
+        self.assertEqual(spk_w, "kseniya")
+        # Явное переопределение male_speaker/female_speaker всё ещё имеет приоритет над character_voices.json.
+        _, spk_override = state.synthesize_cached_with_meta("Амия: Привет!", female_speaker="xenia")
+        self.assertEqual(spk_override, "xenia")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state, server_host="127.0.0.1"))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Sec-Fetch-Site: cross-site и подменённый Host -> 403.
+            cross_site = urllib.request.Request(
+                f"http://127.0.0.1:{port}/health",
+                headers={"X-API-Token": "secret123", "Sec-Fetch-Site": "cross-site"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_cs:
+                urllib.request.urlopen(cross_site)
+            self.assertEqual(ctx_cs.exception.code, 403)
+
+            bad_host = urllib.request.Request(
+                f"http://127.0.0.1:{port}/health",
+                headers={"X-API-Token": "secret123", "Host": "evil.example:5000"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_host:
+                urllib.request.urlopen(bad_host)
+            self.assertEqual(ctx_host.exception.code, 403)
+
+            # Transfer-Encoding: chunked -> 411.
+            chunked_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/tts",
+                data=b"5\r\nhello\r\n0\r\n\r\n",
+                headers={"X-API-Token": "secret123", "Transfer-Encoding": "chunked"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_te:
+                urllib.request.urlopen(chunked_req)
+            self.assertEqual(ctx_te.exception.code, 411)
+
+            # Невалидный тип JSON (список) или {"text": null} -> 400.
+            for bad_json in (b"[]", b'{"text": null}'):
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/tts",
+                    data=bad_json,
+                    headers={"Content-Type": "application/json", "X-API-Token": "secret123"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                    urllib.request.urlopen(bad_req)
+                self.assertEqual(ctx_bad.exception.code, 400)
+
+            # Фраза с двоеточием и auto_speaker=False не отрезает префикс и сохраняет голос.
+            keep_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/tts",
+                data=json.dumps(
+                    {
+                        "text": "Солдат: вот кем он был.",
+                        "speaker": "baya",
+                        "auto_speaker": False,
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-API-Token": "secret123"},
+                method="POST",
+            )
+            with urllib.request.urlopen(keep_req) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("X-TTS-Speaker"), "baya")
+            self.assertEqual(mock_http_engine.calls[-1][0], "Солдат: вот кем он был.")
+
+            # Прямой /tts даже с auto_speaker=True не применяет эвристику прилагательных на двоеточие.
+            adj_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/tts",
+                data=json.dumps({"text": "Главный вопрос: я сама справлюсь."}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-API-Token": "secret123"},
+                method="POST",
+            )
+            with urllib.request.urlopen(adj_req) as resp_adj:
+                self.assertEqual(resp_adj.status, 200)
+                self.assertEqual(resp_adj.headers.get("X-TTS-Speaker"), "eugene")
+            self.assertEqual(mock_http_engine.calls[-1][0], "Главный вопрос: я сама справлюсь.")
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

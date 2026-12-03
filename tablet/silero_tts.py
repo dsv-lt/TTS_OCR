@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - только для сред без nu
 
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
 DEFAULT_SILERO_SPEAKERS = ["aidar", "baya", "eugene", "kseniya", "xenia"]
+_XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def split_sentences(text: str, max_len: int = 240) -> list[str]:
@@ -32,6 +33,15 @@ def split_sentences(text: str, max_len: int = 240) -> list[str]:
         buf: list[str] = []
         buf_len = 0
         for w in words:
+            while len(w) > max_len:
+                if buf:
+                    chunks.append(" ".join(buf))
+                    buf = []
+                    buf_len = 0
+                chunks.append(w[:max_len])
+                w = w[max_len:]
+            if not w:
+                continue
             add_len = len(w) + (1 if buf else 0)
             if buf and buf_len + add_len > max_len:
                 chunks.append(" ".join(buf))
@@ -122,14 +132,17 @@ class SileroOnnxTTS:
         speaker: str | None = None,
     ) -> Any:
         """Синтезирует одно предложение в 48 кГц int16 PCM массив."""
+        clean_sentence = _XML_ILLEGAL_CTRL_RE.sub(" ", sentence).strip()
+        if not clean_sentence:
+            return np.zeros(0, dtype=np.int16) if np is not None else array("h")
         active_speaker = self.resolve_speaker(speaker)
         safe_speed = max(0.4, min(2.5, float(speed)))
         if abs(safe_speed - 1.0) > 0.02:
             pct = int(round(safe_speed * 100))
-            ssml_text = f'<speak><prosody rate="{pct}%">{escape(sentence)}</prosody></speak>'
+            ssml_text = f'<speak><prosody rate="{pct}%">{escape(clean_sentence)}</prosody></speak>'
             audio, _ = self.engine.synthesize(ssml_text, speaker=active_speaker, ssml=True)
         else:
-            audio, _ = self.engine.synthesize(sentence, speaker=active_speaker, ssml=False)
+            audio, _ = self.engine.synthesize(clean_sentence, speaker=active_speaker, ssml=False)
         return self._to_pcm16(audio)
 
     def synthesize_pcm16(

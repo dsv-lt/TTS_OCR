@@ -9,6 +9,10 @@ var PluginJS = {
         baseUrl: {
             label: "URL локального сервера",
             hint: "http://127.0.0.1:5000/tts"
+        },
+        apiToken: {
+            label: "X-API-Token (необязательно)",
+            hint: ""
         }
     },
 
@@ -37,6 +41,12 @@ var PluginJS = {
             "Content-Type": "application/json; charset=utf-8",
             "Accept": "audio/wav"
         };
+        if (typeof ttsrv !== "undefined" && ttsrv.userVars && ttsrv.userVars["apiToken"]) {
+            var token = String(ttsrv.userVars["apiToken"]).trim();
+            if (token.length > 0) {
+                headers["X-API-Token"] = token;
+            }
+        }
 
         var resp = ttsrv.httpPost(host, payload, headers);
         if (resp.isSuccessful()) {

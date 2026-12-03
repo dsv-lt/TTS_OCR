@@ -98,11 +98,12 @@ class OverlayOcrService : Service() {
     private var captureWidth = 0
     private var captureHeight = 0
     private var prevFrameLuma: ByteArray? = null
+    private val scaledPixels = IntArray(DIFF_W * DIFF_H)
+    private var rowPackBuffer: ByteBuffer? = null
 
     private val currentState = AtomicInteger(STATE_PAUSED)
     private val destroyed = AtomicBoolean(false)
     private val needResetOcr = AtomicBoolean(true)
-    private val isPlayingAudio = AtomicBoolean(false)
     private val foregroundStarted = AtomicBoolean(false)
     private val utteranceCounter = AtomicLong(0L)
 
@@ -127,6 +128,12 @@ class OverlayOcrService : Service() {
         CrashLog.install(applicationContext)
         prefs = Prefs(this)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        try {
+            cacheDir.listFiles { f -> f.name.startsWith("ocr_tts_") && f.name.endsWith(".wav") }?.forEach {
+                it.delete()
+            }
+        } catch (_: Throwable) {
+        }
         createNotificationChannel()
         startSynthThread()
         startAudioThread()
@@ -160,17 +167,30 @@ class OverlayOcrService : Service() {
             if (overlayButton == null) {
                 createOverlayButton()
             }
-            if (mediaProjection == null) {
-                val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                val proj = mgr.getMediaProjection(resultCode, data)
-                if (proj == null) {
-                    showToast("Не удалось инициализировать MediaProjection.")
-                    stopSelf()
-                    return START_NOT_STICKY
+            val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val proj = mgr.getMediaProjection(resultCode, data)
+            if (proj == null) {
+                showToast("Не удалось инициализировать MediaProjection.")
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            proj.registerCallback(projectionCallback, mainHandler)
+            val prevProj: MediaProjection?
+            synchronized(captureLock) {
+                prevProj = mediaProjection
+                if (prevProj != null) {
+                    releaseVirtualDisplayLocked()
                 }
-                proj.registerCallback(projectionCallback, mainHandler)
-                synchronized(captureLock) {
-                    mediaProjection = proj
+                mediaProjection = proj
+            }
+            if (prevProj != null) {
+                try {
+                    prevProj.unregisterCallback(projectionCallback)
+                } catch (_: Throwable) {
+                }
+                try {
+                    prevProj.stop()
+                } catch (_: Throwable) {
                 }
             }
         } catch (t: Throwable) {
@@ -179,7 +199,7 @@ class OverlayOcrService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -492,10 +512,10 @@ class OverlayOcrService : Service() {
         worker.start()
     }
 
-    private fun runOnMainSync(block: () -> Unit) {
+    private fun runOnMainSync(block: () -> Unit): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             block()
-            return
+            return true
         }
         val latch = CountDownLatch(1)
         var capturedError: Throwable? = null
@@ -508,59 +528,93 @@ class OverlayOcrService : Service() {
                 latch.countDown()
             }
         }
-        latch.await(4, TimeUnit.SECONDS)
+        val completed = latch.await(4, TimeUnit.SECONDS)
         capturedError?.let { throw it }
+        return completed
     }
 
     private fun ensureVirtualDisplayMatchesScreen(): Boolean {
+        if (destroyed.get()) return false
         val (rawW, rawH, dpi) = getScreenSizeAndDpi()
         val maxSide = max(rawW, rawH)
         val scale = if (maxSide > 960) 960f / maxSide.toFloat() else 1f
         val targetW = max(64, (rawW * scale).roundToInt())
         val targetH = max(64, (rawH * scale).roundToInt())
 
+        val proj: MediaProjection
+        val existingVd: VirtualDisplay?
+        val oldReader: ImageReader?
         synchronized(captureLock) {
-            val proj = mediaProjection ?: return false
-            val existingVd = virtualDisplay
-            if (existingVd != null && imageReader != null && targetW == captureWidth && targetH == captureHeight) {
+            proj = mediaProjection ?: return false
+            existingVd = virtualDisplay
+            oldReader = imageReader
+            if (existingVd != null && oldReader != null && targetW == captureWidth && targetH == captureHeight) {
                 return true
             }
+        }
 
+        // Вызов главного потока строго ВНЕ captureLock во избежание AB-BA deadlock с onDestroy().
+        var newReader: ImageReader? = null
+        var newVd: VirtualDisplay? = null
+        val completed = runOnMainSync {
+            if (destroyed.get()) return@runOnMainSync
+            val reader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, 2)
             if (existingVd == null) {
-                // Android 14+: createVirtualDisplay вызывается ровно один раз и на главном потоке.
-                runOnMainSync {
-                    val reader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, 2)
-                    val vd = proj.createVirtualDisplay(
-                        "tts_ocr_capture",
-                        targetW,
-                        targetH,
-                        dpi,
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                        reader.surface,
-                        null,
-                        mainHandler
-                    )
-                    imageReader = reader
-                    virtualDisplay = vd
-                    captureWidth = targetW
-                    captureHeight = targetH
-                }
+                newVd = proj.createVirtualDisplay(
+                    "tts_ocr_capture",
+                    targetW,
+                    targetH,
+                    dpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    reader.surface,
+                    null,
+                    mainHandler
+                )
             } else {
-                // При повороте экрана переиспользуем тот же VirtualDisplay через resize + setSurface.
-                runOnMainSync {
-                    val oldReader = imageReader
-                    val newReader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, 2)
-                    existingVd.resize(targetW, targetH, dpi)
-                    existingVd.setSurface(newReader.surface)
-                    imageReader = newReader
-                    captureWidth = targetW
-                    captureHeight = targetH
+                existingVd.resize(targetW, targetH, dpi)
+                existingVd.setSurface(reader.surface)
+                newVd = existingVd
+            }
+            newReader = reader
+        }
+        if (!completed || newReader == null || newVd == null) {
+            try {
+                newReader?.close()
+            } catch (_: Throwable) {
+            }
+            if (existingVd == null) {
+                try {
+                    newVd?.release()
+                } catch (_: Throwable) {
+                }
+            }
+            return false
+        }
+
+        synchronized(captureLock) {
+            if (destroyed.get() || mediaProjection !== proj) {
+                try {
+                    newReader?.close()
+                } catch (_: Throwable) {
+                }
+                if (existingVd == null) {
                     try {
-                        oldReader?.close()
+                        newVd?.release()
                     } catch (_: Throwable) {
                     }
                 }
+                return false
             }
+            if (existingVd != null && oldReader !== newReader) {
+                try {
+                    oldReader?.close()
+                } catch (_: Throwable) {
+                }
+            }
+            virtualDisplay = newVd
+            imageReader = newReader
+            captureWidth = targetW
+            captureHeight = targetH
             return true
         }
     }
@@ -583,28 +637,38 @@ class OverlayOcrService : Service() {
     private class FallbackToOcrTtsException : Exception()
 
     private fun hasScreenChanged(bmp: Bitmap, skipIfStatic: Boolean): Boolean {
-        val w = bmp.width
-        val h = bmp.height
+        val cropY = (bmp.height * 0.05f).toInt().coerceIn(0, bmp.height - 1)
+        val cropped = Bitmap.createBitmap(bmp, 0, cropY, bmp.width, max(1, bmp.height - cropY))
+        val small = Bitmap.createScaledBitmap(cropped, DIFF_W, DIFF_H, true)
+        if (cropped !== bmp) cropped.recycle()
+        small.getPixels(scaledPixels, 0, DIFF_W, 0, 0, DIFF_W, DIFF_H)
+        if (small !== bmp) small.recycle()
+
         val currLuma = ByteArray(DIFF_W * DIFF_H)
         val prev = prevFrameLuma
-        var diffSum = 0L
-        var idx = 0
+        var totalDiff = 0L
+        var maxBandDiff = 0L
         for (row in 0 until DIFF_H) {
-            val y = (h * 0.05f + (row + 0.5f) * (h * 0.95f) / DIFF_H).toInt().coerceIn(0, h - 1)
+            var rowDiff = 0L
+            val rowOffset = row * DIFF_W
             for (col in 0 until DIFF_W) {
-                val x = ((col + 0.5f) * w / DIFF_W).toInt().coerceIn(0, w - 1)
-                val px = bmp.getPixel(x, y)
+                val idx = rowOffset + col
+                val px = scaledPixels[idx]
                 val luma = ((px shr 16 and 0xff) * 30 + (px shr 8 and 0xff) * 59 + (px and 0xff) * 11) / 100
                 currLuma[idx] = luma.toByte()
                 if (prev != null) {
-                    diffSum += abs(luma - (prev[idx].toInt() and 0xff))
+                    rowDiff += abs(luma - (prev[idx].toInt() and 0xff))
                 }
-                idx++
+            }
+            totalDiff += rowDiff
+            if (rowDiff > maxBandDiff) {
+                maxBandDiff = rowDiff
             }
         }
         if (skipIfStatic && prev != null) {
-            val score = diffSum.toFloat() / (DIFF_W * DIFF_H * 255f)
-            if (score < PIXEL_DIFF_THRESHOLD) {
+            val globalScore = totalDiff.toFloat() / (DIFF_W * DIFF_H * 255f)
+            val bandScore = maxBandDiff.toFloat() / (DIFF_W * 255f)
+            if (globalScore < PIXEL_DIFF_THRESHOLD && bandScore < 0.012f) {
                 return false
             }
         }
@@ -639,13 +703,19 @@ class OverlayOcrService : Service() {
                     bmp.copyPixelsFromBuffer(buffer)
                 } else {
                     val rowBuf = ByteArray(rowBytes)
-                    val packed = ByteBuffer.allocate(height * rowBytes)
+                    val needed = height * rowBytes
+                    var packed = rowPackBuffer
+                    if (packed == null || packed.capacity() < needed) {
+                        packed = ByteBuffer.allocate(needed)
+                        rowPackBuffer = packed
+                    }
+                    packed.clear()
                     for (row in 0 until height) {
                         buffer.position(row * rowStride)
                         buffer.get(rowBuf, 0, rowBytes)
                         packed.put(rowBuf)
                     }
-                    packed.rewind()
+                    packed.flip()
                     bmp.copyPixelsFromBuffer(packed)
                 }
                 if (!hasScreenChanged(bmp, skipIfStatic)) {
@@ -738,6 +808,9 @@ class OverlayOcrService : Service() {
             readTimeout = 20000
             setRequestProperty("Content-Type", "image/jpeg")
             setRequestProperty("Accept", "application/json")
+            if (prefs.apiToken.isNotEmpty()) {
+                setRequestProperty("X-API-Token", prefs.apiToken)
+            }
             setFixedLengthStreamingMode(jpegBytes.size)
         }
         return try {
@@ -790,6 +863,7 @@ class OverlayOcrService : Service() {
             put("text", text)
             put("speaker", speaker)
             put("speed", speed.toDouble())
+            put("auto_speaker", false)
         }.toString().toByteArray(Charsets.UTF_8)
 
         val conn = (URL("$base/tts").openConnection() as HttpURLConnection).apply {
@@ -799,6 +873,9 @@ class OverlayOcrService : Service() {
             readTimeout = 20000
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "audio/wav")
+            if (prefs.apiToken.isNotEmpty()) {
+                setRequestProperty("X-API-Token", prefs.apiToken)
+            }
             setFixedLengthStreamingMode(payload.size)
         }
         return try {
@@ -831,6 +908,9 @@ class OverlayOcrService : Service() {
             readTimeout = 20000
             setRequestProperty("Content-Type", "image/jpeg")
             setRequestProperty("Accept", "audio/wav")
+            if (prefs.apiToken.isNotEmpty()) {
+                setRequestProperty("X-API-Token", prefs.apiToken)
+            }
             setFixedLengthStreamingMode(jpegBytes.size)
         }
         return try {
@@ -984,7 +1064,6 @@ class OverlayOcrService : Service() {
     }
 
     private fun stopCurrentPlayerLocked() {
-        isPlayingAudio.set(false)
         val mp = mediaPlayer ?: return
         mediaPlayer = null
         try {
@@ -1020,51 +1099,51 @@ class OverlayOcrService : Service() {
                 }
 
                 val file = nextFile ?: continue
+                var localMp: MediaPlayer? = null
                 try {
                     if (currentState.get() != STATE_ACTIVE) {
                         continue
                     }
                     val doneSignal = Object()
                     var finished = false
-                    val mp = MediaPlayer().apply {
-                        setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                .build()
-                        )
-                        setDataSource(file.absolutePath)
-                        setOnCompletionListener {
-                            synchronized(doneSignal) {
-                                finished = true
-                                (doneSignal as java.lang.Object).notifyAll()
-                            }
+                    val mp = MediaPlayer()
+                    localMp = mp
+                    mp.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    mp.setDataSource(file.absolutePath)
+                    mp.setOnCompletionListener {
+                        synchronized(doneSignal) {
+                            finished = true
+                            (doneSignal as java.lang.Object).notifyAll()
                         }
-                        setOnErrorListener { _, _, _ ->
-                            synchronized(doneSignal) {
-                                finished = true
-                                (doneSignal as java.lang.Object).notifyAll()
-                            }
-                            true
-                        }
-                        prepare()
                     }
+                    mp.setOnErrorListener { _, _, _ ->
+                        synchronized(doneSignal) {
+                            finished = true
+                            (doneSignal as java.lang.Object).notifyAll()
+                        }
+                        true
+                    }
+                    mp.prepare()
 
-                    val shouldStart = synchronized(audioLock) {
+                    val started = synchronized(audioLock) {
                         if (destroyed.get() || currentState.get() != STATE_ACTIVE || myGen != playbackGeneration) {
                             false
                         } else {
+                            mp.start()
                             mediaPlayer = mp
-                            isPlayingAudio.set(true)
+                            localMp = null
                             true
                         }
                     }
-                    if (!shouldStart) {
-                        mp.release()
+                    if (!started) {
                         continue
                     }
 
-                    mp.start()
                     synchronized(doneSignal) {
                         while (!finished && !destroyed.get() && currentState.get() == STATE_ACTIVE) {
                             synchronized(audioLock) {
@@ -1080,6 +1159,10 @@ class OverlayOcrService : Service() {
                 } catch (t: Throwable) {
                     CrashLog.recordError(applicationContext, "audioThread", t)
                 } finally {
+                    try {
+                        localMp?.release()
+                    } catch (_: Throwable) {
+                    }
                     synchronized(audioLock) {
                         stopCurrentPlayerLocked()
                     }

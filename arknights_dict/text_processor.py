@@ -235,6 +235,8 @@ class ArknightsTextProcessor:
             word = match.group(0)
             lower = word.lower()
             if lower not in self.stress_dict and lower not in self._logged_unknown:
+                if any(p.search(word) for p, _ in self.regex_rules):
+                    continue
                 self._logged_unknown.add(lower)
                 new_words.append(word)
 

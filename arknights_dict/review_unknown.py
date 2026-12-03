@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import urllib.error
@@ -53,10 +54,14 @@ def save_unknown_words(path: Path, words: list[str]) -> None:
     """Перезаписывает unknown_words.txt оставшимися кандидатами."""
     if not words:
         if path.exists():
-            path.write_text("", encoding="utf-8")
+            tmp_path = path.with_suffix(path.suffix + ".tmp")
+            tmp_path.write_text("", encoding="utf-8")
+            tmp_path.replace(path)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(words) + "\n", encoding="utf-8")
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text("\n".join(words) + "\n", encoding="utf-8")
+    tmp_path.replace(path)
 
 
 def _parse_term_spec(spec: str) -> tuple[str, str]:
@@ -94,7 +99,10 @@ def _read_json(path: Path, default: dict) -> dict:
 
 
 def _write_json(path: Path, data: dict) -> None:
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(path)
 
 
 def apply_updates(
@@ -164,10 +172,11 @@ def apply_updates(
     }
 
 
-def reload_server_dict(server_url: str) -> dict[str, object]:
+def reload_server_dict(server_url: str, api_token: str | None = None) -> dict[str, object]:
     """Отправляет POST /reload-dict запущенному локальному TTS-серверу."""
     url = server_url.rstrip("/") + "/reload-dict"
-    req = urllib.request.Request(url, data=b"", method="POST")
+    headers = {"X-API-Token": api_token.strip()} if api_token and api_token.strip() else {}
+    req = urllib.request.Request(url, data=b"", headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=5) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -245,6 +254,11 @@ def main(argv: list[str] | None = None) -> int:
         default="http://127.0.0.1:5000",
         help="Базовый URL локального TTS-сервера (по умолчанию http://127.0.0.1:5000)",
     )
+    parser.add_argument(
+        "--api-token",
+        default=os.environ.get("TTS_API_TOKEN", ""),
+        help="Необязательный X-API-Token для защищённого сервера",
+    )
     args = parser.parse_args(argv)
 
     has_changes = bool(args.add_term or args.add_repl or args.ignore)
@@ -277,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.reload:
         try:
-            res = reload_server_dict(args.server_url)
+            res = reload_server_dict(args.server_url, api_token=args.api_token or None)
             print(f"Сервер обновил словарь: dict_entries={res.get('dict_entries')}")
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
             print(f"Не удалось подключиться к {args.server_url}/reload-dict: {exc}", file=sys.stderr)

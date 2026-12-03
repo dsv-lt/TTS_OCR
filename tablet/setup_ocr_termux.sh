@@ -15,12 +15,20 @@ if [ "${WITH_TESSERACT}" -eq 1 ]; then
   TESSDATA_DIR="${PREFIX:-/usr}/share/tessdata"
   mkdir -p "${TESSDATA_DIR}"
   if [ ! -s "${TESSDATA_DIR}/rus.traineddata" ]; then
-    curl -fsSL -o "${TESSDATA_DIR}/rus.traineddata" \
+    rm -f "${TESSDATA_DIR}/rus.traineddata.part"
+    curl -4 -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 \
+      -o "${TESSDATA_DIR}/rus.traineddata.part" \
       "https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata"
+    test -s "${TESSDATA_DIR}/rus.traineddata.part"
+    mv "${TESSDATA_DIR}/rus.traineddata.part" "${TESSDATA_DIR}/rus.traineddata"
   fi
   if [ ! -s "${TESSDATA_DIR}/eng.traineddata" ]; then
-    curl -fsSL -o "${TESSDATA_DIR}/eng.traineddata" \
+    rm -f "${TESSDATA_DIR}/eng.traineddata.part"
+    curl -4 -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 \
+      -o "${TESSDATA_DIR}/eng.traineddata.part" \
       "https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata"
+    test -s "${TESSDATA_DIR}/eng.traineddata.part"
+    mv "${TESSDATA_DIR}/eng.traineddata.part" "${TESSDATA_DIR}/eng.traineddata"
   fi
   tesseract --list-langs
 else

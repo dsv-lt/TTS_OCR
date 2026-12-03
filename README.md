@@ -21,8 +21,8 @@
    - Встроенный в Silero v5.6 расстановщик ударений и омографов для обычных слов при полном приоритете явных `+`-ударений из словаря Arknights.
    - Плавная регулировка скорости речи через SSML `<prosody rate="...">` и паузы между предложениями.
 3. **Плавающая кнопка Android + автозапуск Termux (`android_app/` + `POST /ocr` + `POST /tts`):**
-   - Компактное Android-приложение (готовый APK `v1.0.2` в [**Releases**](https://github.com/dsv-lt/TTS_OCR/releases), автосборка в GitHub Actions) рисует перетаскиваемую кнопку сбоку экрана: **1 нажатие — старт/пауза** без Shizuku, без TalkBack и без ручного открытия Termux перед каждым чтением (`RUN_COMMAND`).
-   - Быстрый попредложный конвейер (`POST /ocr` + потоковый предсинтез `/tts`, локальный `pixel-diff` на Android, `det_max_side=640`, пауза `0.06 с`) начинает озвучку за ~0.7–1.0 с после появления субтитров.
+   - Компактное Android-приложение (готовый APK `v1.0.3` в [**Releases**](https://github.com/dsv-lt/TTS_OCR/releases), автосборка в GitHub Actions) рисует перетаскиваемую кнопку сбоку экрана: **1 нажатие — старт/пауза** без Shizuku, без TalkBack и без ручного открытия Termux перед каждым чтением (`RUN_COMMAND`).
+   - Быстрый попредложный конвейер (`POST /ocr` + потоковый предсинтез `/tts`, локальный `pixel-diff` на Android, `det_max_side=512`, пауза `0.06 с`) начинает озвучку за ~0.7–1.0 с после появления субтитров.
    - В приложении выбираются **1 мужской и 1 женский голос** — сервер автоматически определяет пол персонажа по [`arknights_dict/character_genders.py`](arknights_dict/character_genders.py) (с нечётким поиском при мелких опечатках OCR и записью новых спикеров в `unknown_speakers.txt`).
    - Полноэкранный OCR **PP-OCRv5 ONNX (`det` + `eslav_PP-OCRv5_mobile_rec`)** поверх `onnxruntime` + `Pillow` (без `OpenCV`) читает текст в любой части экрана и на любом фоне (тёмном, светлом и полупрозрачном).
 4. **Интеграция с Android System TTS (`tablet/tts_server_plugin.js`):**
@@ -57,7 +57,7 @@
 
 ```bash
 python3 -m pip install -r requirements.txt
-python3 -m pip install --no-deps "https://github.com/some1-in-here/silero-tts-onnx/archive/refs/tags/v0.10.0.tar.gz"
+python3 -m pip install --no-deps "https://github.com/some1-in-here/silero-tts-onnx/archive/5449bae2b4afe742185ad39f9d817c3565f6232d.tar.gz"
 silero-onnx models download v5_6_ru
 
 python3 tablet/tts_server.py --speaker eugene

@@ -71,7 +71,7 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Arknights TTS OCR v1.0.2 (Silero v5.6)"
+            text = "Arknights TTS OCR v1.0.3 (Silero v5.6)"
             textSize = 20f
         }
         root.addView(title)
@@ -300,7 +300,7 @@ class MainActivity : Activity() {
         val hasRunCmd = TermuxLauncher.hasRunCommandPermission(this)
 
         Thread {
-            val serverUp = TermuxLauncher.isServerHealthy(prefs.serverUrl)
+            val serverUp = TermuxLauncher.isServerHealthy(prefs.serverUrl, prefs.apiToken)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val sb = StringBuilder()
@@ -317,7 +317,7 @@ class MainActivity : Activity() {
 
     private fun triggerServerCheckAndStart() {
         Thread {
-            if (TermuxLauncher.isServerHealthy(prefs.serverUrl)) {
+            if (TermuxLauncher.isServerHealthy(prefs.serverUrl, prefs.apiToken)) {
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     Toast.makeText(this, "Сервер уже работает.", Toast.LENGTH_SHORT).show()

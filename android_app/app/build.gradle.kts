@@ -11,13 +11,39 @@ android {
         applicationId = "com.dsvlt.ttsocroverlay"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.0.2"
+        versionCode = 3
+        versionName = "1.0.3"
+    }
+
+    val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+    val ksPass = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    val ksAlias = System.getenv("ANDROID_KEY_ALIAS")
+    val ksKeyPass = System.getenv("ANDROID_KEY_PASSWORD")
+    val hasCustomKeystore = !ksPath.isNullOrBlank() && java.io.File(ksPath).isFile &&
+        !ksPass.isNullOrBlank() && !ksAlias.isNullOrBlank() && !ksKeyPass.isNullOrBlank()
+
+    signingConfigs {
+        if (hasCustomKeystore) {
+            create("persistent") {
+                storeFile = java.io.File(ksPath!!)
+                storePassword = ksPass
+                keyAlias = ksAlias
+                keyPassword = ksKeyPass
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            if (hasCustomKeystore) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
+        }
         release {
             isMinifyEnabled = false
+            if (hasCustomKeystore) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
         }
     }
 

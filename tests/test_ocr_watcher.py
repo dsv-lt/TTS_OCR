@@ -35,6 +35,7 @@ from tablet.ocr_watcher import (  # noqa: E402
 from tablet.ppocr_onnx import (  # noqa: E402
     OCRLine,
     PPOCRv5Onnx,
+    _unquote_yaml_scalar,
     ctc_greedy_decode,
     extract_boxes_from_prob_map,
     load_character_dict,
@@ -238,7 +239,7 @@ class TestOCRWatcher(unittest.TestCase):
         ]
         kept = filter_ui_lines(raw_lines, min_confidence=0.60, frame_size=(1000, 600))
         self.assertEqual([ln.text for ln in kept], ["Глава 14", "Кальцит", "Мы выдвигаемся в Каздель."])
-        self.assertEqual(assemble_dialogue(kept, known_speakers=speakers), "Кальцит: Глава 14 Мы выдвигаемся в Каздель.")
+        self.assertEqual(assemble_dialogue(kept, known_speakers=speakers), "Кальцит: Мы выдвигаемся в Каздель.")
 
         # Неизвестное имя на узкой плашке над широкой строкой диалога выделяется по геометрии,
         # а две примерно равные строки предложения не разбиваются на спикера.
@@ -386,6 +387,42 @@ class TestOCRWatcher(unittest.TestCase):
             worker_int.close()
             server.shutdown()
             server.server_close()
+
+    def test_yaml_unquote_utf8_and_fade_in_typewriter_watcher(self) -> None:
+        self.assertEqual(_unquote_yaml_scalar('"ё"'), "ё")
+        self.assertEqual(_unquote_yaml_scalar('"«"'), "«")
+        self.assertEqual(_unquote_yaml_scalar(r'"\u0401"'), "Ё")
+        self.assertEqual(_unquote_yaml_scalar(r'"\""'), '"')
+
+        self.assertFalse(
+            is_duplicate_text(
+                "Мы должны немедленно отправиться",
+                "Мы должны немедленно отправиться в сектор Чернобога.",
+            )
+        )
+
+        # Короткий кадр (< min_chars) во время fade-in не должен блокировать полный кадр.
+        f_short = _make_dark_scene_with_white_box(rect=(30, 120, 260, 150), noise_seed=12)
+        f_full = _make_dark_scene_with_white_box(rect=(30, 120, 260, 150), noise_seed=12)
+        call_no = 0
+
+        def fake_fade_ppocr(img: Image.Image) -> list[OCRLine]:
+            nonlocal call_no
+            call_no += 1
+            if call_no == 1:
+                return [OCRLine("Да", 0.99, (30, 120, 70, 150))]
+            return [OCRLine("Дальше путь свободен.", 0.99, (30, 120, 260, 150))]
+
+        watcher = OCRWatcher(
+            crop_box=parse_crop_box("0.0,0.05,1.0,1.0"),
+            engine="ppocr",
+            min_chars=4,
+            pixel_diff_threshold=0.005,
+            ppocr_fn=fake_fade_ppocr,
+        )
+        self.assertIsNone(watcher.step(f_short))
+        self.assertEqual(watcher.step(f_full), "Дальше путь свободен.")
+        self.assertEqual(call_no, 2)
 
 
 if __name__ == "__main__":

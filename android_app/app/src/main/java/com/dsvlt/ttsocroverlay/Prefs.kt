@@ -1,13 +1,40 @@
 package com.dsvlt.ttsocroverlay
 
 import android.content.Context
+import java.net.URI
 
 class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("tts_ocr_prefs", Context.MODE_PRIVATE)
 
+    companion object {
+        private const val DEFAULT_SERVER_URL = "http://127.0.0.1:5000"
+        private val ALLOWED_HOSTS = setOf("127.0.0.1", "localhost", "::1", "[::1]")
+
+        fun sanitizeLoopbackUrl(raw: String?): String {
+            val trimmed = (raw ?: "").trim().trimEnd('/')
+            if (trimmed.isEmpty()) return DEFAULT_SERVER_URL
+            return try {
+                val uri = URI(trimmed)
+                val scheme = uri.scheme?.lowercase()
+                val host = uri.host?.lowercase()
+                if ((scheme == "http" || scheme == "https") && host != null && host in ALLOWED_HOSTS) {
+                    trimmed
+                } else {
+                    DEFAULT_SERVER_URL
+                }
+            } catch (_: Exception) {
+                DEFAULT_SERVER_URL
+            }
+        }
+    }
+
     var serverUrl: String
-        get() = sp.getString("server_url", "http://127.0.0.1:5000") ?: "http://127.0.0.1:5000"
-        set(value) = sp.edit().putString("server_url", value.trim().trimEnd('/')).apply()
+        get() = sanitizeLoopbackUrl(sp.getString("server_url", DEFAULT_SERVER_URL))
+        set(value) = sp.edit().putString("server_url", sanitizeLoopbackUrl(value)).apply()
+
+    var apiToken: String
+        get() = (sp.getString("api_token", "") ?: "").trim()
+        set(value) = sp.edit().putString("api_token", value.trim()).apply()
 
     var maleSpeaker: String
         get() = sp.getString("male_speaker", "eugene") ?: "eugene"

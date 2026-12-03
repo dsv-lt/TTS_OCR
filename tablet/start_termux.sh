@@ -6,9 +6,19 @@ export PATH="/data/data/com.termux/files/usr/bin:${PATH:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PID_FILE="${PROJECT_DIR}/.server.pid"
+LOCK_FILE="${PROJECT_DIR}/.server.lock"
+LOG_FILE="${PROJECT_DIR}/server.log"
 
 if command -v termux-wake-lock >/dev/null 2>&1; then
   termux-wake-lock || true
+fi
+
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"${LOCK_FILE}"
+  if ! flock -n 9; then
+    echo "TTS-сервер уже запускается другим процессом"
+    exit 0
+  fi
 fi
 
 if command -v curl >/dev/null 2>&1 && curl -sf http://127.0.0.1:5000/health >/dev/null 2>&1; then
@@ -48,14 +58,17 @@ SERVER_ARGS=(
 )
 
 if [ ! -t 1 ]; then
+  if [ -f "${LOG_FILE}" ] && [ "$(wc -c < "${LOG_FILE}" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    mv -f "${LOG_FILE}" "${LOG_FILE}.1"
+  fi
   {
     echo "=== Запуск из Termux RUN_COMMAND: $(date -Iseconds 2>/dev/null || date) ==="
-    nohup python3 -u "${SERVER_ARGS[@]}" </dev/null >> "${PROJECT_DIR}/server.log" 2>&1 &
+    nohup python3 -u "${SERVER_ARGS[@]}" </dev/null >> "${LOG_FILE}" 2>&1 &
     PID=$!
     echo "${PID}" > "${PID_FILE}"
     disown 2>/dev/null || true
     echo "TTS-сервер запущен в фоне (PID ${PID})"
-  } >> "${PROJECT_DIR}/server.log" 2>&1
+  } >> "${LOG_FILE}" 2>&1
   exit 0
 fi
 

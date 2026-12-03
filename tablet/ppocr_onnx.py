@@ -5,15 +5,20 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import urllib.request
 from typing import Any
 
 import numpy as np
 from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = 16_000_000
+MAX_MODEL_DOWNLOAD_BYTES = 64 * 1024 * 1024
 
 try:
     import onnxruntime as ort
@@ -71,7 +76,21 @@ def _download_file(url: str, dest: Path, min_bytes: int, expected_sha256: str) -
     curl_bin = shutil.which("curl")
     if curl_bin:
         proc = subprocess.run(
-            [curl_bin, "-4", "-fsSL", "--retry", "3", "--connect-timeout", "10", url, "-o", str(tmp_path)],
+            [
+                curl_bin,
+                "-4",
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--retry",
+                "3",
+                "--connect-timeout",
+                "10",
+                url,
+                "-o",
+                str(tmp_path),
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
@@ -82,8 +101,20 @@ def _download_file(url: str, dest: Path, min_bytes: int, expected_sha256: str) -
             raise RuntimeError(f"Ошибка загрузки {url} через curl: {err}")
     else:
         req = urllib.request.Request(url, headers={"User-Agent": "TTS_OCR/1.0"})
-        with urllib.request.urlopen(req, timeout=60) as resp, tmp_path.open("wb") as out:
-            shutil.copyfileobj(resp, out)
+        total = 0
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp, tmp_path.open("wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_MODEL_DOWNLOAD_BYTES:
+                        raise RuntimeError(f"Файл превышает допустимый размер ({MAX_MODEL_DOWNLOAD_BYTES} байт): {url}")
+                    out.write(chunk)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     if not tmp_path.is_file() or tmp_path.stat().st_size < min_bytes:
         tmp_path.unlink(missing_ok=True)
@@ -117,11 +148,19 @@ def _unquote_yaml_scalar(raw: str) -> str:
     if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
         return val[1:-1].replace("''", "'")
     if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        inner = val[1:-1]
         try:
-            return bytes(inner, "utf-8").decode("unicode_escape")
-        except UnicodeDecodeError:
-            return inner
+            parsed = json.loads(val)
+            if isinstance(parsed, str):
+                return parsed
+        except json.JSONDecodeError:
+            return (
+                val[1:-1]
+                .replace('\\"', '"')
+                .replace("\\\\", "\\")
+                .replace("\\n", "\n")
+                .replace("\\t", "\t")
+                .replace("\\r", "\r")
+            )
     return val
 
 

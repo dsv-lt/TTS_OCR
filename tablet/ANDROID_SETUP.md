@@ -60,7 +60,7 @@ git clone https://github.com/dsv-lt/TTS_OCR.git ~/TTS_OCR
 cd ~/TTS_OCR
 
 python3 -m pip install num2words
-python3 -m pip install --no-deps "https://github.com/some1-in-here/silero-tts-onnx/archive/refs/tags/v0.10.0.tar.gz"
+python3 -m pip install --no-deps "https://github.com/some1-in-here/silero-tts-onnx/archive/5449bae2b4afe742185ad39f9d817c3565f6232d.tar.gz"
 silero-onnx models download v5_6_ru
 
 chmod +x tablet/start_termux.sh tablet/setup_termux.sh
@@ -238,13 +238,13 @@ python3 -m unittest discover -s tests
 - **Жёлтый (`…`)** — приложение само запускает локальный сервер в Termux и ждёт готовности;
 - **Зелёный (`❚❚`)** — экран сканируется целиком (`PP-OCRv5 ONNX`), реплики читаются мужским или женским голосом в зависимости от персонажа.
 
-1. **Обновите репозиторий в Termux и скачайте готовый APK (`v1.0.2`):**
+1. **Обновите репозиторий в Termux и скачайте готовый APK (`v1.0.3`):**
    - Откройте Termux и обновите серверную часть проекта (важно для работы быстрого конвейера `/ocr` и переключения голосов М/Ж):
      ```bash
      cd ~/TTS_OCR && git pull
      ```
    - Откройте страницу релизов проекта: **`https://github.com/dsv-lt/TTS_OCR/releases`**
-   - Скачайте файл **`Arknights-TTS-OCR-v1.0.2.apk`** из последнего релиза и установите его на устройство. *(Самые свежие промежуточные сборки также доступны в GitHub → вкладка **Actions** → последний успешный запуск `Build Android APK` → **Artifacts** → `Arknights-TTS-OCR-debug-apk`.)*
+   - Скачайте файл **`Arknights-TTS-OCR-v1.0.3.apk`** из последнего релиза и установите его на устройство. *(Самые свежие промежуточные сборки также доступны в GitHub → вкладка **Actions** → последний успешный запуск `Build Android APK` → **Artifacts** → `Arknights-TTS-OCR-debug-apk`.)*
 
 2. **Однократная настройка разрешений:**
    - Убедитесь, что выполнен `bash tablet/setup_termux.sh` — скрипт уже включил `allow-external-apps = true` в `~/.termux/termux.properties` и скачал модели `PP-OCRv5`.

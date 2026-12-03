@@ -36,7 +36,7 @@ object TermuxLauncher {
         return context.checkSelfPermission(RUN_COMMAND_PERMISSION) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun isServerHealthy(baseUrl: String): Boolean {
+    fun isServerHealthy(baseUrl: String, apiToken: String = ""): Boolean {
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("${baseUrl.trimEnd('/')}/health")
@@ -44,6 +44,9 @@ object TermuxLauncher {
                 requestMethod = "GET"
                 connectTimeout = 1500
                 readTimeout = 1500
+                if (apiToken.isNotEmpty()) {
+                    setRequestProperty("X-API-Token", apiToken)
+                }
             }
             conn.responseCode in 200..299
         } catch (_: Exception) {
@@ -61,22 +64,23 @@ object TermuxLauncher {
             return Result.failure(SecurityException("Нет разрешения com.termux.permission.RUN_COMMAND."))
         }
 
+        val args = mutableListOf(
+            START_SCRIPT_PATH,
+            prefs.defaultSpeaker,
+            "--male-speaker",
+            prefs.maleSpeaker,
+            "--female-speaker",
+            prefs.femaleSpeaker
+        )
+        if (prefs.apiToken.isNotEmpty()) {
+            args.add("--api-token")
+            args.add(prefs.apiToken)
+        }
+
         val intent = Intent(ACTION_RUN_COMMAND).apply {
             setClassName(TERMUX_PACKAGE, SERVICE_RUN_COMMAND)
             putExtra("com.termux.RUN_COMMAND_PATH", BASH_BIN_PATH)
-            putExtra(
-                "com.termux.RUN_COMMAND_ARGUMENTS",
-                arrayOf(
-                    START_SCRIPT_PATH,
-                    prefs.defaultSpeaker,
-                    "--auto-speaker",
-                    "--enable-ocr",
-                    "--male-speaker",
-                    prefs.maleSpeaker,
-                    "--female-speaker",
-                    prefs.femaleSpeaker
-                )
-            )
+            putExtra("com.termux.RUN_COMMAND_ARGUMENTS", args.toTypedArray())
             putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home/TTS_OCR")
             putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
         }
@@ -94,7 +98,7 @@ object TermuxLauncher {
         maxWaitMs: Long = 55000L,
         isCancelled: () -> Boolean = { false }
     ): Result<Boolean> {
-        if (isServerHealthy(prefs.serverUrl)) {
+        if (isServerHealthy(prefs.serverUrl, prefs.apiToken)) {
             return Result.success(true)
         }
         val launchRes = startTermuxServer(context, prefs)
@@ -108,7 +112,7 @@ object TermuxLauncher {
             if (isCancelled()) {
                 return Result.success(false)
             }
-            if (isServerHealthy(prefs.serverUrl)) {
+            if (isServerHealthy(prefs.serverUrl, prefs.apiToken)) {
                 return Result.success(true)
             }
             if (!retried && (System.currentTimeMillis() - startedAt) >= 18000L) {

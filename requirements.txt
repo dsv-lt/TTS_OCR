@@ -4,7 +4,7 @@ num2words>=0.5.13
 Pillow>=10.0.0
 
 # Также установите движок Silero ONNX без лишних зависимостей:
-#   python3 -m pip install --no-deps "https://github.com/some1-in-here/silero-tts-onnx/archive/refs/tags/v0.10.0.tar.gz"
+#   python3 -m pip install --no-deps "https://github.com/some1-in-here/silero-tts-onnx/archive/5449bae2b4afe742185ad39f9d817c3565f6232d.tar.gz"
 # Опционально:
 #   soundfile>=0.12.1   # только для прямого CLI `silero-onnx ... -o out.wav`
 #   pymorphy3>=2.0.0    # для автогенерации русских падежей в arknights_dict/build_dict.py

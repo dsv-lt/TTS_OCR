@@ -15,7 +15,15 @@ if [ -d .git ]; then
 fi
 
 python3 -m pip install -q num2words
-python3 -m pip install -q --no-deps "https://github.com/some1-in-here/silero-tts-onnx/archive/refs/tags/v0.10.0.tar.gz"
+SILERO_URL="https://github.com/some1-in-here/silero-tts-onnx/archive/5449bae2b4afe742185ad39f9d817c3565f6232d.tar.gz"
+SILERO_SHA256="433fbcb4065f7890c4235c770ea7e14f363cd719c7c6c3a80687167c07dd8014"
+TMP_TAR="$(mktemp -t silero-tts-onnx.XXXXXX.tar.gz)"
+trap 'rm -f "${TMP_TAR}"' EXIT
+curl -4 -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 "${SILERO_URL}" -o "${TMP_TAR}"
+printf '%s  %s\n' "${SILERO_SHA256}" "${TMP_TAR}" | sha256sum -c -
+python3 -m pip install -q --no-deps "${TMP_TAR}"
+rm -f "${TMP_TAR}"
+trap - EXIT
 
 if ! silero-onnx models list 2>/dev/null | grep -q "v5_6_ru"; then
   silero-onnx models download v5_6_ru

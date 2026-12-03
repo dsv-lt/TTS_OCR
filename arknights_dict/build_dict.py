@@ -106,6 +106,8 @@ def expand_term(stressed_lemma: str, morph: object | None = None) -> dict[str, s
         projected = _project_stress(stressed_lower, form)
         if projected is not None:
             result[form] = projected
+            if "ё" in form:
+                result.setdefault(form.replace("ё", "е"), projected)
     return result
 
 
@@ -130,8 +132,11 @@ def build_stress_dictionary(base_terms_path: Path, output_path: Path) -> dict[st
         expanded[key.lower().replace("+", "")] = stressed.lower()
 
     sorted_dict = dict(sorted(expanded.items(), key=lambda kv: kv[0]))
-    with output_path.open("w", encoding="utf-8") as f:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
         json.dump(sorted_dict, f, ensure_ascii=False, indent=2)
+    tmp_path.replace(output_path)
     return sorted_dict
 
 
@@ -167,9 +172,12 @@ def scrape_wiki_candidates(output_path: Path) -> int:
                 break
 
     unique_titles = sorted(set(titles))
-    with output_path.open("w", encoding="utf-8") as f:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
         for title in unique_titles:
             f.write(f"{title}\n")
+    tmp_path.replace(output_path)
     return len(unique_titles)
 
 

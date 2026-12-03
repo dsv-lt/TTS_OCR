@@ -704,10 +704,11 @@ class OverlayOcrService : Service() {
                 } else {
                     val rowBuf = ByteArray(rowBytes)
                     val needed = height * rowBytes
-                    var packed = rowPackBuffer
-                    if (packed == null || packed.capacity() < needed) {
-                        packed = ByteBuffer.allocate(needed)
-                        rowPackBuffer = packed
+                    val existingPack = rowPackBuffer
+                    val packed: ByteBuffer = if (existingPack == null || existingPack.capacity() < needed) {
+                        ByteBuffer.allocate(needed).also { rowPackBuffer = it }
+                    } else {
+                        existingPack
                     }
                     packed.clear()
                     for (row in 0 until height) {

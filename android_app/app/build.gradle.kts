@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -19,13 +21,13 @@ android {
     val ksPass = System.getenv("ANDROID_KEYSTORE_PASSWORD")
     val ksAlias = System.getenv("ANDROID_KEY_ALIAS")
     val ksKeyPass = System.getenv("ANDROID_KEY_PASSWORD")
-    val hasCustomKeystore = !ksPath.isNullOrBlank() && java.io.File(ksPath).isFile &&
+    val hasCustomKeystore = !ksPath.isNullOrBlank() && File(ksPath).isFile &&
         !ksPass.isNullOrBlank() && !ksAlias.isNullOrBlank() && !ksKeyPass.isNullOrBlank()
 
     signingConfigs {
         if (hasCustomKeystore) {
             create("persistent") {
-                storeFile = java.io.File(ksPath!!)
+                storeFile = File(ksPath!!)
                 storePassword = ksPass
                 keyAlias = ksAlias
                 keyPassword = ksKeyPass
